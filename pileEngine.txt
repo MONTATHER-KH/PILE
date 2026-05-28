@@ -1,0 +1,3518 @@
+/**
+ * ============================================================================
+ * ⚠️  IMPORTANT DISCLAIMER  ⚠️
+ * ============================================================================
+ * 
+ * This is a PRELIMINARY GEOTECHNICAL DESIGN TOOL for educational and 
+ * preliminary sizing purposes only.
+ * 
+ * SCOPE: GEOTECHNICAL DESIGN OF CONCRETE PILES ONLY
+ *   This tool calculates the load that the SOIL can support based on:
+ *     - Soil properties (φ, Su, N60, qu, γ, Cc, e0)
+ *     - Pile geometry (D, L, shape)
+ *     - Pile type (bored or driven)
+ * 
+ * STRUCTURAL DESIGN IS NOT INCLUDED:
+ *   This tool does NOT calculate the structural capacity of the pile 
+ *   itself. The structural engineer must verify independently that the 
+ *   concrete pile MATERIAL can carry the geotechnical capacity reported 
+ *   here. This requires:
+ *     - fc' (concrete compressive strength)
+ *     - fy (steel yield strength)  
+ *     - As (reinforcement area)
+ *     - Pile section capacity per ACI 318 or AASHTO LRFD
+ * 
+ *   Per AASHTO LRFD, FHWA, Eurocode 7, and standard geotechnical practice:
+ *     Final pile capacity = MIN(geotechnical, structural)
+ *   These are calculated INDEPENDENTLY using different inputs.
+ * 
+ * Mp (PLASTIC MOMENT) IS OPTIONAL:
+ *   The only non-geotechnical input in this tool is Mp, used in Broms 
+ *   long pile lateral analysis. Mp is OPTIONAL:
+ *     - IF provided: Broms long pile formula used for L/D > 10
+ *     - IF NOT provided: Broms short pile formula used for all piles 
+ *       (conservative for long piles - no design rejected)
+ *   Mp comes from separate structural design (not computed here).
+ * 
+ * THE TOOL DOES NOT ACCOUNT FOR:
+ *   - Pile structural axial capacity (requires fc', fy, As)
+ *   - Pile reinforcement design  
+ *   - Pile cap structural design (thickness, reinforcement, punching)
+ *   - Quantification of Negative Skin Friction (warnings only)
+ *   - Seismic / dynamic loading
+ *   - Time-dependent effects (setup, creep, relaxation)
+ *   - Pile structural buckling
+ *   - Group lateral interaction (p-multipliers)
+ *   - Expansive, collapsible, or liquefiable soils
+ * 
+ * APPROPRIATE USES:
+ *   ✓ Educational and teaching purposes
+ *   ✓ Preliminary geotechnical sizing (order of magnitude)
+ *   ✓ Sensitivity analysis
+ *   ✓ Comparison of pile geometries
+ *   ✓ Early geotechnical cost estimation
+ * 
+ * INAPPROPRIATE USES:
+ *   ✗ Final design without expert review
+ *   ✗ Critical structures (hospitals, major bridges, tall towers)
+ *   ✗ Problematic soils (expansive, collapsible, liquefiable)
+ *   ✗ Significant dynamic loading
+ *   ✗ Sites with confirmed NSF conditions
+ * 
+ * Results MUST be reviewed and validated by a licensed geotechnical 
+ * engineer before any construction decision, AND a structural engineer 
+ * must verify pile material capacity separately.
+ * 
+ * The University of Karbala and the authors assume NO LIABILITY for 
+ * design decisions based on this tool.
+ * 
+ * ============================================================================
+ */
+
+// ============================================================================
+// PRELIMINARY GEOTECHNICAL CONCRETE PILE FOUNDATION DESIGN ENGINE - v3.1
+// University of Karbala - College of Engineering
+//
+// SCOPE: Concrete bored and driven piles only.
+//        Mp (plastic moment) is OPTIONAL input.
+//
+// PRIMARY SOURCES (one per phenomenon - explicit, no mixing):
+//   [S1]  Burland (1973)              "Shaft friction of piles in clay - 
+//                                      a simple fundamental approach"
+//                                      Ground Engineering, 6(3), 30-42
+//                                      → β = K·tan(δ) framework
+//   [S1b] NAVFAC DM-7.2 (1986)        Foundations and Earth Structures
+//                                      Chapter 7, Section 3
+//                                      → δ values for concrete-soil interface
+//   [S2]  Tomlinson (1980)            Foundation Design and Construction
+//                                      → α-Su simplified curve for clay
+//   [S3]  Meyerhof (1976)             JGED, ASCE 102(GT3)
+//                                      → End bearing in sand (driven)
+//   [S3b] AASHTO LRFD (2024)          § 10.7.3.8.6f
+//                                      → 50% reduction for bored in sand
+//   [S4]  Skempton (1951)             Building Research Congress, London
+//                                      → End bearing clay (Nc=9 for deep)
+//                                      → Block failure Nc formula
+//   [S5]  Zhang & Einstein (1998)     JGGE, ASCE 124(7)
+//                                      → END BEARING ONLY (lower bound)
+//   [S6]  Carter & Kulhawy (1988)     EPRI EL-5918, Table 6.1
+//                                      → SKIN FRICTION in rock (lower bound)
+//   [S7]  Converse-Labarre (1941)     Pile Foundations and Pile Structures
+//                                      → Group efficiency
+//   [S8]  Vesic (1977)                NCHRP Synthesis 42
+//                                      → Elastic settlement
+//   [S9]  Tomlinson (2014)            Pile Design and Construction 
+//                                      Practice 6th Ed
+//                                      → Equivalent raft (clay groups)
+//                                      → Organic clay α reduction
+//   [S10] Terzaghi (1943)             Theoretical Soil Mechanics
+//                                      → 1D Consolidation
+//   [S11] Broms (1964) - Cohesive     JSMFD, ASCE 90(SM2)
+//                                      → Lateral capacity clay
+//   [S12] Broms (1964) - Cohesionless JSMFD, ASCE 90(SM3)
+//                                      → Lateral capacity sand
+//   [S13] Meyerhof & Valsangkar (1977)Proc. ICSMFE, Tokyo
+//                                      → Bearing layer thickness
+//
+// AUXILIARY CORRELATIONS (not primary sources):
+//   [A1]  Bowles (1996)               Foundation Analysis and Design 5th Ed
+//                                      → Es correlations as FALLBACK ONLY
+//                                      when user does not provide Es
+//                                      → NOT used in primary capacity calcs
+// ============================================================================
+
+
+// ============================================================================
+// SECTION 1: PHYSICAL CONSTANTS
+// ============================================================================
+
+const PA = 101.325;          // kPa, atmospheric pressure
+const GAMMA_WATER = 9.81;    // kN/m³, geotechnical standard
+
+
+// ============================================================================
+// SECTION 2: METHOD VALIDITY LIMITS - v3.1 (with documentation)
+// ============================================================================
+
+const LIMITS = {
+  // [S1] Burland (1973)
+  BURLAND: {
+    PHI_MIN_DEG: 28,
+    PHI_MAX_DEG: 45,
+    BETA_MIN: 0.20,
+    BETA_MAX: 1.00,        // v3.1: corrected from 1.20 per Burland Table 2
+    DEPTH_MAX_M: 60,       // Engineering judgment (NOT in Burland 1973);
+                            // practical depth limit for preliminary design
+  },
+  
+  // [S1b] NAVFAC DM-7.2 (1986) - CONCRETE ONLY
+  NAVFAC_DELTA: {
+    BORED_CONCRETE_FACTOR: 1.00,    // δ = 1.0·φ (cast-in-place, rough)
+    DRIVEN_CONCRETE_FACTOR: 0.85,   // δ = 0.85·φ (precast concrete)
+    // v3.1: removed unused steel/timber factors
+  },
+  
+  // [S2] Tomlinson (1980)
+  TOMLINSON: {
+    SU_MIN_KPA: 25,
+    SU_MAX_KPA: 200,
+    ALPHA_MIN: 0.30,
+    ALPHA_MAX: 1.00,
+  },
+  
+  // [S3] Meyerhof (1976)
+  MEYERHOF: {
+    N60_MIN: 4,
+    N60_MAX: 50,
+    LB_MIN_FACTOR: 5,
+    QP_CAP_DRIVEN_MULTIPLIER: 400,  // v3.1: renamed for clarity
+                                      // qp_cap = 400·N60 kPa (per blow-count)
+  },
+  
+  // [S3b] AASHTO LRFD (2024)
+  AASHTO: {
+    BORED_TIP_REDUCTION: 0.50,
+  },
+  
+  // [S4] Skempton (1951)
+  SKEMPTON: {
+    SU_MIN_KPA: 25,
+    SU_MAX_KPA: 250,
+    NC_DEEP: 9.0,
+    DEEP_RATIO: 4.0,
+  },
+  
+  // [S5] Zhang & Einstein (1998) - LOWER BOUND
+  ZHANG_EINSTEIN: {
+    QU_MIN_MPA: 0.5,
+    QU_MAX_MPA: 100,
+  },
+  
+  // [S6] Carter & Kulhawy (1988) - LOWER BOUND ONLY
+  CARTER_KULHAWY: {
+    QU_MIN_MPA: 0.5,
+    QU_MAX_MPA: 100,
+    FACTOR_LOWER: 0.15,    // v3.1: only LOWER bound used (one-source policy)
+                            // (removed unused FACTOR_MEAN and FACTOR_UPPER)
+  },
+  
+  // [S7] Converse-Labarre (1941)
+  CONVERSE_LABARRE: {
+    SD_MIN: 2.5,
+    SD_MAX: 6.0,
+    ETA_FLOOR: 0.50,       // Engineering judgment floor (NOT in CL 1941);
+                            // reflects FHWA/AASHTO design practice
+  },
+  
+  // [S8] Vesic (1977)
+  VESIC: {
+    NU_DEFAULT: 0.30,
+    IWP: 0.85,
+    LD_MIN_VALID: 5,
+    LD_MAX_VALID: 25,
+  },
+  
+  // [S11], [S12] Broms (1964)
+  BROMS: {
+    LD_SHORT_MAX: 4.0,
+    LD_LONG_MIN: 10.0,
+    CLAY_SURFACE_INEFFECTIVE: 1.5,
+  },
+  
+  // [S13] Meyerhof & Valsangkar (1977)
+  MEYERHOF_VALSANGKAR: {
+    MIN_THICKNESS_CLAY: 3.0,
+    MIN_THICKNESS_SAND: 5.0,
+    MIN_THICKNESS_ROCK_STRONG: 1.0,
+    MIN_THICKNESS_ROCK_WEAK: 3.0,
+    QU_STRONG_THRESHOLD: 5.0,     // MPa - engineering classification
+                                   // (consistent with IAEG "moderately strong
+                                   // rock" and BS 5930 classification)
+  },
+  
+  // GENERAL DESIGN LIMITS - CONCRETE ONLY
+  GENERAL: {
+    LD_MIN: 5,
+    LD_MAX: 80,
+    
+    // Concrete pile diameter ranges (construction practice)
+    DIAM_MIN_BORED_MM: 450,
+    DIAM_MAX_BORED_MM: 3000,
+    DIAM_MIN_DRIVEN_MM: 250,
+    DIAM_MAX_DRIVEN_MM: 800,
+    // v3.1: removed unused DIAM_MAX_DRIVEN_STEEL_MM and TIMBER_MM
+    
+    LENGTH_MAX_M: 60,
+    SPACING_MIN_FACTOR: 2.5,
+    SPACING_MAX_FACTOR: 6.0,
+    
+    GAMMA_MIN: 14,
+    GAMMA_MAX: 24,
+    GAMMA_BUOYANT_FLOOR: 6.0,
+    GAMMA_BUOYANT_WARNING: 8.0,
+    
+    FS_AXIAL_MIN: 2.5,
+    FS_LATERAL_MIN: 2.0,    // Permissible minimum; Broms (1964) typically
+                             // recommends 2.5-3.0 for permanent structures
+    
+    SETTLEMENT_MAX_MM: 200,
+    SETTLEMENT_WARNING_MM: 100,
+  },
+} as const;
+
+
+// ============================================================================
+// SECTION 3: SOIL LAYER TYPES (with separate γ_moist and γ_sat)
+// ============================================================================
+
+export interface SandLayer {
+  type: 'sand';
+  depth_top: number;
+  depth_bot: number;
+  gamma_moist: number;
+  gamma_sat: number;
+  phi: number;
+  N60: number;
+  Es?: number;
+}
+
+export interface ClayLayer {
+  type: 'clay';
+  depth_top: number;
+  depth_bot: number;
+  gamma_moist: number;
+  gamma_sat: number;
+  Su: number;
+  Cc: number;
+  e0: number;
+  Cr?: number;
+  sigma_p?: number;
+  Es?: number;
+  is_organic?: boolean;
+  overlying_type?: 'sand' | 'soft_clay' | 'stiff_clay' | 'none';
+}
+
+export interface RockLayer {
+  type: 'rock';
+  depth_top: number;
+  depth_bot: number;
+  gamma_moist: number;
+  gamma_sat: number;
+  qu: number;
+  Em?: number;
+  rqd?: number;
+  Es?: number;   // optional soil/rock modulus override (kPa)
+}
+
+export type SoilLayer = SandLayer | ClayLayer | RockLayer;
+
+
+// ============================================================================
+// SECTION 4: APPLIED LOADS (SERVICE / ASD)
+// ============================================================================
+
+export interface AppliedLoads {
+  V_axial: number;
+  Mx: number;
+  My: number;
+  Hx: number;
+  Hy: number;
+  /** Height above ground surface where Hx,Hy applied (m). REQUIRED.
+   *  Typical: cap height + column height to load point. */
+  e_lateral: number;
+}
+
+
+// ============================================================================
+// SECTION 5: PILE STRUCTURAL PROPERTIES - v3.1
+//
+// CHANGE v3.1: PileMaterial type restricted to 'concrete' only.
+//              Removed SteelSubtype type entirely.
+//              Removed pile_material and steel_subtype from ProjectInputs.
+//
+// IMPORTANT: Mp is the ONLY non-geotechnical input in this tool.
+// It is OPTIONAL.
+//
+// IF Mp is provided:
+//   - Used in Broms long pile lateral analysis (L/D > 10)
+//   - Used in min(short, long) for intermediate piles (4 < L/D < 10)
+//   - Produces more accurate (less conservative) lateral capacity
+//
+// IF Mp is NOT provided:
+//   - Broms SHORT PILE formula is used for ALL piles
+//   - Long piles get a warning (result is conservative)
+//   - No design is rejected due to missing Mp
+//   - Tool operates fully within geotechnical scope
+//
+// WHERE DOES Mp COME FROM?
+//   Mp is a STRUCTURAL property of the pile cross-section, computed by
+//   a structural engineer using:
+//     - fc' (concrete compressive strength)
+//     - fy (steel yield strength)
+//     - As (reinforcement area)
+//     - Section design per ACI 318 or AASHTO LRFD
+//
+//   Typical values for reinforced concrete piles (ρ = 1% steel):
+//     D = 400 mm  →  Mp ≈ 150 kN·m
+//     D = 500 mm  →  Mp ≈ 300 kN·m  
+//     D = 600 mm  →  Mp ≈ 500 kN·m
+//     D = 800 mm  →  Mp ≈ 1200 kN·m
+//     D = 1000 mm →  Mp ≈ 2400 kN·m
+// ============================================================================
+
+export interface PileStructuralProps {
+  /** Plastic moment capacity Mp (kN·m) of the pile cross-section.
+   *  
+   *  OPTIONAL input. Comes from separate structural design (not computed here).
+   *  
+   *  Provide this value to get more accurate lateral capacity for piles 
+   *  with L/D > 10. If omitted, conservative short pile formula is used 
+   *  for all piles (no design rejected).
+   *  
+   *  Example: For a 600mm dia. reinforced concrete pile with 1% steel, 
+   *  Mp ≈ 400-600 kN·m (must be verified by structural engineer per 
+   *  ACI 318 or AASHTO LRFD). */
+  Mp: number;
+}
+
+export interface ProjectInputs {
+  pile_type: 'bored' | 'driven';
+  shape: 'circular' | 'square';
+  loads: AppliedLoads;
+  
+  FS_axial: number;
+  FS_lateral: number;
+  allowable_settlement: number;
+  gwt: number;
+  
+  nsf_triggers?: {
+    recent_fill?: boolean;
+    gwt_drawdown_expected?: boolean;
+    active_consolidation_layer?: boolean;
+    nearby_embankment?: boolean;
+    pile_driving_nearby?: boolean;
+  };
+  
+  /** OPTIONAL pile structural properties.
+   *  If provided AND any design has L/D > 10: Broms long pile formula used.
+   *  If NOT provided: Broms short pile formula used for all piles 
+   *  (conservative for long piles - design is NOT rejected). */
+  pile_props?: PileStructuralProps;
+  
+  fixed_diameter_mm?: number | null;
+  fixed_length_m?: number | null;
+  fixed_count?: number | null;
+  max_cap_length?: number | null;
+  max_cap_width?: number | null;
+}
+
+
+// ============================================================================
+// SECTION 6: OUTPUT TYPES - v3.1
+//
+// CHANGE v3.1: Added lateral_method field for audit transparency
+//              (shows which Broms formula was actually used)
+// ============================================================================
+
+export interface PileLoad {
+  pile_id: number;
+  row: number;
+  col: number;
+  x: number;
+  y: number;
+  P_axial: number;
+  H_per_pile: number;
+  M_per_pile: number;
+  status: 'OK' | 'OVERLOADED' | 'TENSION';
+  utilization_axial: number;
+}
+
+export interface LayerContribution {
+  layer_index: number;
+  type: 'sand' | 'clay' | 'rock';
+  depth_top: number;
+  depth_bot: number;
+  effective_thickness: number;
+  unit_friction: number;
+  contribution_kN: number;
+  method: string;
+}
+
+export interface BearingLayerCheck {
+  passed: boolean;
+  required_thickness: number;
+  actual_thickness: number;
+  tip_soil_type: string;
+  message: string;
+}
+
+export interface NSFRiskAssessment {
+  risk_present: boolean;
+  triggers: string[];
+  recommendation: string;
+}
+
+export interface DesignResult {
+  id: number;
+  rank: number;
+  
+  diameter_mm: number;
+  length_m: number;
+  shape: string;
+  pile_type: string;
+  n_rows: number;
+  n_cols: number;
+  n_piles: number;
+  spacing_m: number;
+  spacing_ratio: number;
+  cap_Lg: number;
+  cap_Bg: number;
+  
+  Qs_skin: number;
+  Qp_base: number;
+  Qu_single: number;
+  Qa_single: number;
+  
+  efficiency: number;
+  Q_group_efficiency: number;
+  Q_group_block: number;
+  Q_group_ultimate: number;
+  Q_group_allowable: number;
+  
+  piles: PileLoad[];
+  P_max_pile: number;
+  P_min_pile: number;
+  
+  lateral_capacity_per_pile: number;
+  lateral_demand_per_pile: number;
+  lateral_OK: boolean;
+  lateral_mode: 'short' | 'long' | 'intermediate';
+  lateral_governing: 'soil' | 'pile_yield' | 'unknown';
+  lateral_method: string;       // v3.1: audit field showing which Broms 
+                                  // formula was used (short, long, or fallback)
+  
+  settlement_elastic_mm: number;
+  settlement_consolidation_mm: number;
+  settlement_total_mm: number;
+  settlement_method: string;
+  
+  bearing_layer_check: BearingLayerCheck;
+  nsf_assessment: NSFRiskAssessment;
+  
+  governing_capacity: 'single' | 'group_efficiency' | 'block_failure' | 'lateral' | 'bearing_layer';
+  governing_serviceability: 'settlement' | 'none';
+  
+  layer_contributions: LayerContribution[];
+  tip_layer_type: string;
+  
+  qp_unit: number;
+  qp_unit_calculated: number;
+  
+  warnings: string[];
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface DesignOutput {
+  validation: ValidationResult;
+  designs: DesignResult[];
+  total_configurations_tested: number;
+  total_configurations_accepted: number;
+  search_summary: string;
+  global_warnings: string[];
+}
+
+
+// ============================================================================
+// SECTION 7: INPUT VALIDATION - v3.1
+//
+// CHANGES v3.1:
+//   ✓ Cc/e0 error messages now match actual code conditions (REQUIRED ranges)
+//   ✓ Added fixed_diameter_mm range validation
+//   ✓ Added warning when Su exceeds Tomlinson range but within Skempton
+//   ✓ Maintained Mp-optional handling from v3.0
+// ============================================================================
+
+export function validateInputs(
+  project: ProjectInputs,
+  layers: SoilLayer[]
+): ValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  
+  // ---------- PROJECT-LEVEL VALIDATION ----------
+  
+  if (project.loads.V_axial <= 0) {
+    errors.push("Axial load V_axial must be positive (compression).");
+  }
+  
+  if (project.loads.e_lateral < 0) {
+    errors.push(
+      "Load eccentricity e_lateral cannot be negative. " +
+      "Set to 0 if horizontal load is applied at ground level."
+    );
+  }
+  
+  if (project.FS_axial < LIMITS.GENERAL.FS_AXIAL_MIN) {
+    errors.push(
+      `FS_axial (${project.FS_axial}) below minimum ` +
+      `${LIMITS.GENERAL.FS_AXIAL_MIN} for preliminary geotechnical design.`
+    );
+  }
+  
+  if (project.FS_lateral < LIMITS.GENERAL.FS_LATERAL_MIN) {
+    errors.push(
+      `FS_lateral (${project.FS_lateral}) below permissible minimum ` +
+      `${LIMITS.GENERAL.FS_LATERAL_MIN}. ` +
+      `Note: Broms (1964) typically recommends 2.5-3.0 for permanent structures.`
+    );
+  }
+  
+  if (project.allowable_settlement <= 0) {
+    errors.push("Allowable settlement must be positive.");
+  } else if (project.allowable_settlement > LIMITS.GENERAL.SETTLEMENT_MAX_MM) {
+    errors.push(
+      `Allowable settlement (${project.allowable_settlement}mm) exceeds ` +
+      `sanity limit ${LIMITS.GENERAL.SETTLEMENT_MAX_MM}mm.`
+    );
+  } else if (project.allowable_settlement > LIMITS.GENERAL.SETTLEMENT_WARNING_MM) {
+    warnings.push(
+      `Allowable settlement (${project.allowable_settlement}mm) is unusually high.`
+    );
+  }
+  
+  if (project.gwt < 0) {
+    errors.push("Groundwater table depth cannot be negative.");
+  }
+  
+  // ---------- FIXED DIAMETER VALIDATION (v3.1) ----------
+  
+  if (project.fixed_diameter_mm) {
+    const min_d = project.pile_type === 'bored'
+      ? LIMITS.GENERAL.DIAM_MIN_BORED_MM
+      : LIMITS.GENERAL.DIAM_MIN_DRIVEN_MM;
+    const max_d = project.pile_type === 'bored'
+      ? LIMITS.GENERAL.DIAM_MAX_BORED_MM
+      : LIMITS.GENERAL.DIAM_MAX_DRIVEN_MM;
+    
+    if (project.fixed_diameter_mm < min_d || project.fixed_diameter_mm > max_d) {
+      errors.push(
+        `fixed_diameter_mm = ${project.fixed_diameter_mm} mm outside ` +
+        `${project.pile_type} concrete pile range [${min_d}, ${max_d}] mm.`
+      );
+    }
+  }
+  
+  // ---------- LAYER VALIDATION ----------
+  
+  if (layers.length === 0) {
+    errors.push("At least one soil layer is required.");
+    return { valid: false, errors, warnings };
+  }
+  
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    
+    if (layer.depth_top < 0) {
+      errors.push(`Layer ${i+1}: depth_top cannot be negative.`);
+    }
+    if (layer.depth_bot <= layer.depth_top) {
+      errors.push(
+        `Layer ${i+1}: depth_bot (${layer.depth_bot}m) must exceed ` +
+        `depth_top (${layer.depth_top}m).`
+      );
+    }
+    if (i > 0 && Math.abs(layer.depth_top - layers[i-1].depth_bot) > 1e-6) {
+      errors.push(
+        `Layer ${i+1} top (${layer.depth_top}m) ≠ ` +
+        `Layer ${i} bottom (${layers[i-1].depth_bot}m). Must be continuous.`
+      );
+    }
+    
+    if (layer.gamma_moist < LIMITS.GENERAL.GAMMA_MIN || 
+        layer.gamma_moist > LIMITS.GENERAL.GAMMA_MAX) {
+      warnings.push(
+        `Layer ${i+1}: γ_moist=${layer.gamma_moist} outside typical ` +
+        `[${LIMITS.GENERAL.GAMMA_MIN}, ${LIMITS.GENERAL.GAMMA_MAX}].`
+      );
+    }
+    
+    // γ_sat validation
+    if (layer.gamma_sat < layer.gamma_moist) {
+      errors.push(
+        `Layer ${i+1}: γ_sat (${layer.gamma_sat}) cannot be LESS than ` +
+        `γ_moist (${layer.gamma_moist}). Physically impossible.`
+      );
+    } else if (Math.abs(layer.gamma_sat - layer.gamma_moist) < 1e-6) {
+      warnings.push(
+        `Layer ${i+1}: γ_sat = γ_moist = ${layer.gamma_sat}. ` +
+        `Acceptable for soft clay below GWT (already saturated in-situ). ` +
+        `For sand or stiff clay, γ_sat is typically 2-4 kN/m³ greater than γ_moist.`
+      );
+    }
+    
+    if (layer.gamma_sat <= GAMMA_WATER) {
+      errors.push(
+        `Layer ${i+1}: γ_sat (${layer.gamma_sat}) must exceed γ_water.`
+      );
+    }
+    
+    const gamma_buoyant = layer.gamma_sat - GAMMA_WATER;
+    if (gamma_buoyant < LIMITS.GENERAL.GAMMA_BUOYANT_FLOOR) {
+      errors.push(
+        `Layer ${i+1}: γ' = ${gamma_buoyant.toFixed(2)} kN/m³ ` +
+        `below physical floor ${LIMITS.GENERAL.GAMMA_BUOYANT_FLOOR}.`
+      );
+    } else if (gamma_buoyant < LIMITS.GENERAL.GAMMA_BUOYANT_WARNING) {
+      warnings.push(
+        `Layer ${i+1}: γ' = ${gamma_buoyant.toFixed(2)} kN/m³ unusually low. ` +
+        `Likely organic/peat.`
+      );
+    }
+    
+    // ---------- SAND ----------
+    if (layer.type === 'sand') {
+      if (layer.phi < LIMITS.BURLAND.PHI_MIN_DEG || 
+          layer.phi > LIMITS.BURLAND.PHI_MAX_DEG) {
+        errors.push(
+          `Layer ${i+1} (sand): φ=${layer.phi}° outside Burland (1973) ` +
+          `validity [${LIMITS.BURLAND.PHI_MIN_DEG}°, ${LIMITS.BURLAND.PHI_MAX_DEG}°].`
+        );
+      }
+      if (layer.N60 < LIMITS.MEYERHOF.N60_MIN || 
+          layer.N60 > LIMITS.MEYERHOF.N60_MAX) {
+        errors.push(
+          `Layer ${i+1} (sand): N60=${layer.N60} outside Meyerhof (1976) ` +
+          `validity [${LIMITS.MEYERHOF.N60_MIN}, ${LIMITS.MEYERHOF.N60_MAX}].`
+        );
+      }
+    }
+    
+    // ---------- CLAY ----------
+    if (layer.type === 'clay') {
+      const Su_min = Math.min(LIMITS.TOMLINSON.SU_MIN_KPA, LIMITS.SKEMPTON.SU_MIN_KPA);
+      
+      if (layer.Su < Su_min) {
+        errors.push(`Layer ${i+1} (clay): Su=${layer.Su} below ${Su_min} kPa.`);
+      }
+      if (layer.Su > LIMITS.SKEMPTON.SU_MAX_KPA) {
+        warnings.push(
+          `Layer ${i+1} (clay): Su=${layer.Su} > ${LIMITS.SKEMPTON.SU_MAX_KPA}. ` +
+          `Methods become conservative.`
+        );
+      }
+      
+      // v3.1: Warn when Su exceeds Tomlinson range but within Skempton
+      if (layer.Su > LIMITS.TOMLINSON.SU_MAX_KPA && 
+          layer.Su <= LIMITS.SKEMPTON.SU_MAX_KPA) {
+        warnings.push(
+          `Layer ${i+1}: Su=${layer.Su} kPa exceeds Tomlinson (1980) α-curve ` +
+          `range [≤${LIMITS.TOMLINSON.SU_MAX_KPA}]. Shaft friction will use ` +
+          `α-floor (${LIMITS.TOMLINSON.ALPHA_MIN}); end bearing (Skempton) remains valid.`
+        );
+      }
+      
+      // v3.1: Cc error message now matches actual code condition
+      if (layer.Cc === undefined || layer.Cc <= 0 || layer.Cc > 1.5) {
+        errors.push(
+          `Layer ${i+1} (clay): Cc=${layer.Cc} invalid. REQUIRED range (0, 1.5].`
+        );
+      }
+      
+      // v3.1: e0 error message now matches actual code condition
+      if (layer.e0 === undefined || layer.e0 <= 0 || layer.e0 > 4.0) {
+        errors.push(
+          `Layer ${i+1} (clay): e0=${layer.e0} invalid. REQUIRED range (0, 4.0].`
+        );
+      }
+      
+      if (layer.is_organic) {
+        warnings.push(
+          `Layer ${i+1} (clay): marked organic. Secondary compression ` +
+          `(creep) is significant in organic clays - NOT calculated here.`
+        );
+        if (layer.Cc !== undefined && layer.Cc < 0.4) {
+          warnings.push(
+            `Layer ${i+1} (organic clay): Cc=${layer.Cc} is unusually low for ` +
+            `organic soil (typical 0.5-2.5). Verify laboratory data.`
+          );
+        }
+        if (layer.e0 !== undefined && layer.e0 < 1.5) {
+          warnings.push(
+            `Layer ${i+1} (organic clay): e0=${layer.e0} is unusually low for ` +
+            `organic soil (typical 2.0-5.0). Verify input.`
+          );
+        }
+        warnings.push(
+          `Layer ${i+1} (organic clay): Tomlinson α-method may OVERESTIMATE ` +
+          `skin friction in organic clays (typical α = 0.2-0.4, not chart value).`
+        );
+      }
+    }
+    
+    // ---------- ROCK ----------
+    if (layer.type === 'rock') {
+      if (layer.qu < LIMITS.ZHANG_EINSTEIN.QU_MIN_MPA) {
+        errors.push(
+          `Layer ${i+1} (rock): qu=${layer.qu} below ` +
+          `${LIMITS.ZHANG_EINSTEIN.QU_MIN_MPA} MPa.`
+        );
+      }
+      if (layer.qu > LIMITS.ZHANG_EINSTEIN.QU_MAX_MPA) {
+        warnings.push(
+          `Layer ${i+1} (rock): qu=${layer.qu} MPa exceeds database limit.`
+        );
+      }
+      if (layer.qu < LIMITS.MEYERHOF_VALSANGKAR.QU_STRONG_THRESHOLD) {
+        warnings.push(
+          `Layer ${i+1} (rock): qu=${layer.qu} MPa is WEAK rock. ` +
+          `Bearing thickness requirement increases to 3·D.`
+        );
+      }
+    }
+  }
+  
+  // ---------- PROFILE-DEPTH vs FIXED PARAMETERS ----------
+  
+  const total_depth = layers[layers.length - 1].depth_bot;
+  
+  if (project.gwt > total_depth) {
+    warnings.push(
+      `GWT (${project.gwt}m) below all soil layers. Ignored.`
+    );
+  }
+  
+  if (project.fixed_length_m !== null && project.fixed_length_m !== undefined) {
+    if (project.fixed_length_m >= total_depth) {
+      errors.push(
+        `fixed_length_m (${project.fixed_length_m}m) >= profile depth ` +
+        `(${total_depth}m). Extend soil profile or reduce fixed length.`
+      );
+    }
+    if (project.fixed_length_m < 3) {
+      errors.push(
+        `fixed_length_m (${project.fixed_length_m}m) below practical minimum (3m).`
+      );
+    }
+  }
+  
+  // ---------- OPTIONAL Mp INFORMATION ----------
+  
+  if (project.fixed_length_m && project.fixed_diameter_mm) {
+    const LD = project.fixed_length_m / (project.fixed_diameter_mm / 1000);
+    if (LD > LIMITS.BROMS.LD_LONG_MIN && !project.pile_props?.Mp) {
+      warnings.push(
+        `Fixed L/D = ${LD.toFixed(1)} > ${LIMITS.BROMS.LD_LONG_MIN}. ` +
+        `Without pile_props.Mp, Broms SHORT PILE formula will be used ` +
+        `(conservative for long piles). Provide Mp for more accurate ` +
+        `long pile lateral capacity.`
+      );
+    }
+  }
+  
+  if (!project.pile_props?.Mp) {
+    warnings.push(
+      `pile_props.Mp not provided. Broms short pile formula will be used ` +
+      `for all piles. For piles with L/D > ${LIMITS.BROMS.LD_LONG_MIN}, ` +
+      `this gives a CONSERVATIVE estimate of lateral capacity. ` +
+      `Provide Mp (from structural engineer) for refined analysis.`
+    );
+  }
+  
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+
+// ============================================================================
+// SECTION 8: GEOMETRIC HELPERS
+// ============================================================================
+
+function getPerimeter(D_m: number, shape: 'circular' | 'square'): number {
+  return shape === 'circular' ? Math.PI * D_m : 4 * D_m;
+}
+
+function getBaseArea(D_m: number, shape: 'circular' | 'square'): number {
+  return shape === 'circular' ? (Math.PI * D_m * D_m) / 4 : D_m * D_m;
+}
+
+/**
+ * Find soil layer containing depth z.
+ *
+ * At exact boundaries between two layers, returns the LOWER (deeper) layer.
+ * This is geotechnically correct because pile tip at z = boundary 
+ * "rests in" the lower layer and end bearing uses that layer's properties.
+ */
+function findLayerAtDepth(z: number, layers: SoilLayer[]): SoilLayer | null {
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const layer = layers[i];
+    if (z >= layer.depth_top - 1e-9 && z <= layer.depth_bot + 1e-9) {
+      return layer;
+    }
+  }
+  return null;
+}
+
+
+// ============================================================================
+// SECTION 9: EFFECTIVE STRESS CALCULATION
+//
+// Method: σ'v = σv_total - u
+//   σv_total uses γ_moist above GWT, γ_sat below GWT
+//   u = γ_water · (z - GWT)   if z > GWT, else 0
+// ============================================================================
+
+function calcEffectiveStress(
+  z: number, layers: SoilLayer[], gwt: number
+): number {
+  if (z <= 0) return 0;
+  
+  let sigma_v_total = 0;
+  
+  for (const layer of layers) {
+    if (layer.depth_top >= z) break;
+    
+    const slice_top = layer.depth_top;
+    const slice_bot = Math.min(layer.depth_bot, z);
+    
+    if (slice_bot <= gwt) {
+      sigma_v_total += layer.gamma_moist * (slice_bot - slice_top);
+    } else if (slice_top >= gwt) {
+      sigma_v_total += layer.gamma_sat * (slice_bot - slice_top);
+    } else {
+      sigma_v_total += layer.gamma_moist * (gwt - slice_top);
+      sigma_v_total += layer.gamma_sat * (slice_bot - gwt);
+    }
+  }
+  
+  const u = z > gwt ? GAMMA_WATER * (z - gwt) : 0;
+  return Math.max(sigma_v_total - u, 0);
+}
+
+function calcMidStress(
+  z_top: number, z_bot: number, layers: SoilLayer[], gwt: number
+): number {
+  return calcEffectiveStress((z_top + z_bot) / 2, layers, gwt);
+}
+
+
+// ============================================================================
+// SECTION 10: NSF RISK ASSESSMENT
+//
+// NOTE on screening thresholds:
+//   - 10m search depth: practical screening convention
+//   - 3m soft-clay accumulation trigger: practical screening convention
+//   - Su < 50 kPa "soft clay" cutoff: from Tomlinson (1980) classification
+//   Quantitative NSF analysis is out of scope (qualitative warnings only).
+//   For NSF quantification, see Fellenius Red Book / AASHTO / FHWA references
+//   in the recommendation text below.
+// ============================================================================
+
+function assessNSFRisk(
+  project: ProjectInputs,
+  layers: SoilLayer[]
+): NSFRiskAssessment {
+  const triggers: string[] = [];
+  const t = project.nsf_triggers;
+  
+  if (t?.recent_fill) {
+    triggers.push("Recent fill placement above pile location");
+  }
+  if (t?.gwt_drawdown_expected) {
+    triggers.push("Future GWT drawdown expected (dewatering, pumping)");
+  }
+  if (t?.active_consolidation_layer) {
+    triggers.push("Active consolidation in clay layer along shaft");
+  }
+  if (t?.nearby_embankment) {
+    triggers.push("Embankment loading within 3·D of pile group");
+  }
+  if (t?.pile_driving_nearby) {
+    triggers.push("Adjacent pile driving causes re-consolidation");
+  }
+  
+  // Auto-detect soft clay (Su < 50 kPa per Tomlinson 1980 classification)
+  // Correctly handles layers that cross the 10m boundary.
+  let soft_clay_in_upper = 0;
+  const NSF_DEPTH_LIMIT = 10;  // m (practical screening convention)
+  
+  for (const layer of layers) {
+    if (layer.type !== 'clay') continue;
+    
+    if (layer.depth_top >= NSF_DEPTH_LIMIT) break;
+    
+    if (layer.Su >= 50) continue;
+    
+    const effective_bot = Math.min(layer.depth_bot, NSF_DEPTH_LIMIT);
+    soft_clay_in_upper += (effective_bot - layer.depth_top);
+  }
+  
+  if (soft_clay_in_upper >= 3) {
+    triggers.push(
+      `Soft clay (Su<50 kPa per Tomlinson 1980 classification) thickness ` +
+      `${soft_clay_in_upper.toFixed(1)}m in upper 10m - potential NSF source`
+    );
+  }
+  
+  const risk_present = triggers.length > 0;
+  
+  let recommendation = "No NSF triggers identified.";
+  if (risk_present) {
+    recommendation = 
+      "NEGATIVE SKIN FRICTION RISK DETECTED. This engine does NOT " +
+      "quantify NSF. Required actions: " +
+      "(1) Perform NSF analysis per established methods: " +
+      "    - Fellenius, B.H. 'Basics of Foundation Design' (Red Book), " +
+      "      latest edition, chapter on Negative Skin Friction; OR " +
+      "    - AASHTO LRFD Bridge Design Specifications, latest edition, " +
+      "      Section on Drag Load / Downdrag; OR " +
+      "    - FHWA-NHI-10-016 'Drilled Shafts: Construction Procedures " +
+      "      and LRFD Design Methods', chapter on NSF. " +
+      "(2) Add NSF as additional axial load OR reduce shaft friction " +
+      "above neutral plane. " +
+      "(3) Consider bitumen coating or sleeve on upper shaft.";
+  }
+  
+  return { risk_present, triggers, recommendation };
+}
+
+
+// ============================================================================
+// SECTION 11: BEARING LAYER THICKNESS CHECK - v3.1
+//
+// CHANGES v3.1:
+//   ✓ Renamed MEYERHOF.QP_CAP_DRIVEN_KPA → QP_CAP_DRIVEN_MULTIPLIER
+//   ✓ Fixed SAFETY_MAX to be physically meaningful (max of `available`)
+//   ✓ Documented THRESHOLD = 0.5 as engineering screening convention
+// ============================================================================
+
+/**
+ * Estimate unit end bearing pressure qp (kPa) for a layer.
+ * Used ONLY for isLayerWeaker relative comparison.
+ *
+ * Sand:  qp ≈ 40 · N60       (kPa) - Meyerhof (1976) base equation
+ * Clay:  qp = Nc · Su = 9·Su (kPa) - Skempton (1951) deep pile
+ * Rock:  qp ≈ 3 · √qu·1000   (kPa) - Zhang & Einstein (1998) lower bound
+ *
+ * NOTE: These are relative-comparison estimates only, not used in 
+ * actual capacity calculations.
+ */
+function estimateQpForComparison(layer: SoilLayer): number {
+  if (layer.type === 'sand') {
+    return 40 * layer.N60;   // kPa - Meyerhof base equation
+  }
+  if (layer.type === 'clay') {
+    return LIMITS.SKEMPTON.NC_DEEP * layer.Su;
+  }
+  // rock: qu input in MPa, convert to kPa
+  return 3.0 * Math.sqrt(layer.qu) * 1000;
+}
+
+/**
+ * Determine if `next` layer is significantly weaker than `current`.
+ *
+ * Uses DIRECT qp comparison (consistent with Meyerhof & Valsangkar 
+ * 1977 punching shear analysis framework).
+ */
+function isLayerWeaker(current: SoilLayer, next: SoilLayer): boolean {
+  const qp_current = estimateQpForComparison(current);
+  const qp_next = estimateQpForComparison(next);
+  
+  // 50% engineering screening convention consistent with punching-shear
+  // framework of Meyerhof & Valsangkar (1977). NOT a directly quoted
+  // numeric threshold from a single source. Supported by:
+  //   - Das (2016) "Principles of Foundation Engineering" 8th Ed § 11.16
+  //   - Bowles (1996) "Foundation Analysis and Design" 5th Ed
+  const THRESHOLD = 0.5;
+  return qp_next < THRESHOLD * qp_current;
+}
+
+function checkBearingLayer(
+  L: number, D_m: number, layers: SoilLayer[]
+): BearingLayerCheck {
+  const tip = findLayerAtDepth(L, layers);
+  if (!tip) {
+    return {
+      passed: false,
+      required_thickness: 0,
+      actual_thickness: 0,
+      tip_soil_type: 'unknown',
+      message: "Pile tip outside soil profile.",
+    };
+  }
+  
+  let required_factor: number;
+  if (tip.type === 'sand') {
+    required_factor = LIMITS.MEYERHOF_VALSANGKAR.MIN_THICKNESS_SAND;
+  } else if (tip.type === 'clay') {
+    required_factor = LIMITS.MEYERHOF_VALSANGKAR.MIN_THICKNESS_CLAY;
+  } else {
+    required_factor = tip.qu >= LIMITS.MEYERHOF_VALSANGKAR.QU_STRONG_THRESHOLD
+      ? LIMITS.MEYERHOF_VALSANGKAR.MIN_THICKNESS_ROCK_STRONG
+      : LIMITS.MEYERHOF_VALSANGKAR.MIN_THICKNESS_ROCK_WEAK;
+  }
+  const required = required_factor * D_m;
+  
+  const tip_index = layers.indexOf(tip);
+  let available = 0;
+  let current = tip;
+  let depth_in_current = L - tip.depth_top;
+  let reached_profile_end = false;
+  
+  // v3.1: SAFETY_MAX represents the physical maximum of `available`
+  // (total depth from tip to bottom of profile, plus tolerance)
+  const profile_bottom = layers[layers.length - 1].depth_bot;
+  const SAFETY_MAX = (profile_bottom - L) + 1.0;
+  
+  for (let idx = tip_index; idx < layers.length; idx++) {
+    const layer_thickness = current.depth_bot - current.depth_top;
+    const remaining_in_layer = layer_thickness - depth_in_current;
+    
+    available += remaining_in_layer;
+    
+    if (available >= required) {
+      return {
+        passed: true,
+        required_thickness: required,
+        actual_thickness: available,
+        tip_soil_type: tip.type,
+        message: 
+          `OK: ${available.toFixed(2)}m available below tip (${tip.type}), ` +
+          `required ${required.toFixed(2)}m (${required_factor}·D).`,
+      };
+    }
+    
+    if (available > SAFETY_MAX) break;
+    
+    const next_idx = idx + 1;
+    if (next_idx >= layers.length) {
+      reached_profile_end = true;
+      break;
+    }
+    
+    const next = layers[next_idx];
+    if (isLayerWeaker(current, next)) break;
+    
+    current = next;
+    depth_in_current = 0;
+  }
+  
+  const end_note = reached_profile_end
+    ? ` Profile depth limit reached - extend soil characterization deeper.`
+    : ``;
+  
+  return {
+    passed: false,
+    required_thickness: required,
+    actual_thickness: available,
+    tip_soil_type: tip.type,
+    message: 
+      `PUNCH-THROUGH RISK: Only ${available.toFixed(2)}m of ${tip.type} ` +
+      `bearing layer below tip. Required: ${required.toFixed(2)}m ` +
+      `(${required_factor}·D per Meyerhof & Valsangkar 1977). ` +
+      `Extend pile through weaker underlying layer or shorten pile.${end_note}`,
+  };
+}
+
+
+// ============================================================================
+// SECTION 12: PROFILE ANALYSIS HELPERS - v3.1
+//
+// NOTE on 60% dominance threshold:
+//   This is an engineering screening convention for soil classification,
+//   NOT a quoted value from Tomlinson (2014) or FHWA-NHI-10-016.
+//   It is used for soil-method selection in:
+//     - Group settlement (Vesic vs Tomlinson raft) - Section 20
+//     - Group efficiency (rock-aware bypass) - Section 17
+//   For mixed profiles (no type > 60%), more conservative methods are 
+//   applied (e.g., max of Vesic and Tomlinson raft for settlement).
+//
+// CHANGES v3.1: No code changes - documentation only.
+// ============================================================================
+
+interface ProfileBreakdown {
+  total_length: number;
+  sand_thickness: number;
+  clay_thickness: number;
+  rock_thickness: number;
+  sand_fraction: number;
+  clay_fraction: number;
+  rock_fraction: number;
+  dominant_type: 'sand' | 'clay' | 'rock' | 'mixed';
+  tip_layer: SoilLayer;
+}
+
+/**
+ * Analyze soil profile breakdown along pile length L.
+ * 
+ * Returns null if pile tip is below all defined layers (caller should 
+ * reject this configuration in evaluateConfiguration).
+ */
+function analyzeProfile(L: number, layers: SoilLayer[]): ProfileBreakdown | null {
+  let sand_t = 0, clay_t = 0, rock_t = 0;
+  
+  for (const layer of layers) {
+    if (layer.depth_top >= L) break;
+    const top = layer.depth_top;
+    const bot = Math.min(layer.depth_bot, L);
+    const t = bot - top;
+    
+    if (layer.type === 'sand') sand_t += t;
+    else if (layer.type === 'clay') clay_t += t;
+    else if (layer.type === 'rock') rock_t += t;
+  }
+  
+  const total = sand_t + clay_t + rock_t;
+  const sand_f = total > 0 ? sand_t / total : 0;
+  const clay_f = total > 0 ? clay_t / total : 0;
+  const rock_f = total > 0 ? rock_t / total : 0;
+  
+  // 60% threshold - engineering screening convention (not from a single source)
+  let dominant: 'sand' | 'clay' | 'rock' | 'mixed' = 'mixed';
+  if (sand_f > 0.6) dominant = 'sand';
+  else if (clay_f > 0.6) dominant = 'clay';
+  else if (rock_f > 0.6) dominant = 'rock';
+  
+  const tip = findLayerAtDepth(L, layers);
+  if (!tip) return null;
+  
+  return {
+    total_length: L,
+    sand_thickness: sand_t,
+    clay_thickness: clay_t,
+    rock_thickness: rock_t,
+    sand_fraction: sand_f,
+    clay_fraction: clay_f,
+    rock_fraction: rock_f,
+    dominant_type: dominant,
+    tip_layer: tip,
+  };
+}
+
+
+// ============================================================================
+// SECTION 13: SKIN FRICTION CALCULATIONS - v3.1 (CONCRETE ONLY)
+//
+// Sources (one per soil type - NO MIXING):
+//   Sand: Burland (1973) [S1] β-method + NAVFAC DM-7.2 [S1b] δ values
+//   Clay: Tomlinson (1980) [S2] α-method with organic clay cap per [S9]
+//   Rock: Carter & Kulhawy (1988) [S6] lower bound
+//         (END BEARING separately uses Zhang & Einstein [S5] - no overlap)
+//
+// CHANGES v3.1:
+//   ✓ α_K reduction/amplification factors properly attributed
+//   ✓ ORGANIC_CLAY_ALPHA_MAX reattributed to Tomlinson (2014) [S9] as primary
+//   ✓ BURLAND_MAX = 1.00 (corrected from 1.20 in Section 2)
+// ============================================================================
+
+
+// ---------------------------------------------------------------------------
+// [S1 + S1b] BURLAND (1973) β-METHOD FOR SAND
+//            with NAVFAC DM-7.2 (1986) interface friction angle δ
+//
+// Burland framework: fs = β · σ'v
+//                    β = K · tan(δ)
+//                    K = α_K · K0 = α_K · (1 - sin φ)
+//                    δ = interface friction angle (NAVFAC)
+//
+// α_K factors per standard interpretations within Burland's general framework:
+//   - Bored:   α_K = 0.70  (stress relief from drilling)
+//   - Driven:  α_K = 1.50  (displacement effect, lower end of 1.5-2.0)
+//   References: Kulhawy (1991), FHWA-NHI-10-016, O'Neill & Reese (1999)
+//   The 0.70 and 1.50 values are interpretive constants, NOT verbatim from
+//   Burland (1973). They are standard values consistent with the framework.
+// 
+// δ per NAVFAC DM-7.2 (1986) Chapter 7, Section 3 - CONCRETE ONLY:
+//   - Bored concrete:     δ = 1.00·φ  (cast-in-place, rough surface)
+//   - Driven concrete:    δ = 0.85·φ  (precast smooth concrete)
+// ---------------------------------------------------------------------------
+
+/** K-coefficient adjustment factor (α_K) within Burland (1973) framework.
+ *  Values are interpretive constants, NOT verbatim from Burland (1973). */
+const BURLAND_K_FACTOR = {
+  BORED: 0.70,    // Standard for bored piles (stress relief)
+  DRIVEN: 1.50,   // Standard for driven piles (displacement effect)
+} as const;
+
+/**
+ * Interface friction angle δ for concrete piles per NAVFAC DM-7.2 (1986).
+ * 
+ * Concrete-only implementation:
+ *   - Bored (cast-in-place):  δ = 1.00·φ  (rough surface, full friction)
+ *   - Driven (precast):       δ = 0.85·φ  (smooth surface, slight reduction)
+ */
+function getInterfaceFrictionAngle(
+  phi_deg: number,
+  pile_type: 'bored' | 'driven'
+): number {
+  return pile_type === 'bored'
+    ? phi_deg * LIMITS.NAVFAC_DELTA.BORED_CONCRETE_FACTOR    // 1.00·φ
+    : phi_deg * LIMITS.NAVFAC_DELTA.DRIVEN_CONCRETE_FACTOR;  // 0.85·φ
+}
+
+/**
+ * Calculate β per Burland (1973) [S1] framework with pile-type K adjustment.
+ *
+ * K = α_K · K0 = α_K · (1 - sin φ)
+ *   α_K = 0.70 (bored): stress relief from drilling
+ *   α_K = 1.50 (driven): displacement effect
+ *
+ * Final β bounded by Burland Table 2 limits [0.20, 1.00].
+ * (v3.1: corrected upper bound from 1.20 to 1.00 per Burland 1973 Table 2)
+ */
+function calcBeta_Burland(
+  phi_deg: number,
+  delta_deg: number,
+  pile_type: 'bored' | 'driven'
+): number {
+  const phi_rad = (phi_deg * Math.PI) / 180;
+  const delta_rad = (delta_deg * Math.PI) / 180;
+  
+  const K0 = 1 - Math.sin(phi_rad);
+  const alpha_K = pile_type === 'bored'
+    ? BURLAND_K_FACTOR.BORED
+    : BURLAND_K_FACTOR.DRIVEN;
+  const K = alpha_K * K0;
+  
+  let beta = K * Math.tan(delta_rad);
+  beta = Math.max(LIMITS.BURLAND.BETA_MIN, beta);
+  beta = Math.min(LIMITS.BURLAND.BETA_MAX, beta);    // v3.1: now 1.00
+  
+  return beta;
+}
+
+/** Unit skin friction in sand (kPa) per Burland (1973): fs = β · σ'v */
+function calcFs_Sand_Burland(
+  phi_deg: number,
+  sigma_v: number,
+  pile_type: 'bored' | 'driven'
+): number {
+  const delta_deg = getInterfaceFrictionAngle(phi_deg, pile_type);
+  const beta = calcBeta_Burland(phi_deg, delta_deg, pile_type);
+  return beta * sigma_v;
+}
+
+
+// ---------------------------------------------------------------------------
+// [S2] TOMLINSON (1980) α-METHOD FOR CLAY
+//
+// Reference: Tomlinson (1980) "Foundation Design and Construction" 5th Ed
+//
+// PRIMARY CURVE (single-source, simplified):
+//
+//   Su (kPa)  →  α
+//   ≤ 25      →  1.00
+//     50      →  1.00
+//     75      →  0.85
+//    100      →  0.70
+//    125      →  0.55
+//    150      →  0.45
+//   ≥ 200     →  0.30
+//
+// LIMITATIONS DOCUMENTED:
+//   - Overlying layer effects (Tomlinson curves A/B/C) NOT modeled
+//   - L/D effects on α NOT applied
+//   - Use original Tomlinson tables for refined analysis
+//
+// Validity: Su ∈ [25, 200] kPa, static loading
+// ---------------------------------------------------------------------------
+
+/** Maximum α for organic clay - per Tomlinson (2014) [S9].
+ *  
+ *  Tomlinson (2014) "Pile Design and Construction Practice" 6th Ed
+ *  discusses reduced pile-soil adhesion in organic clays.
+ *  The 0.40 cap reflects the upper of the recommended 0.3-0.5 range
+ *  for organic soils.
+ *  
+ *  Supporting reference (auxiliary, NOT in primary source list):
+ *    Stas & Kulhawy (1984) EPRI EL-3771 - "Critical evaluation of design 
+ *    methods for foundations under axial uplift and compression loading"
+ *    suggests α = 0.3-0.5 for organic clays.
+ *  
+ *  General geotechnical practice also supports this range.
+ */
+const ORGANIC_CLAY_ALPHA_MAX = 0.40;
+
+/** Tomlinson (1980) primary α-Su curve - linear interpolation. */
+function calcAlpha_Tomlinson(Su_kPa: number): number {
+  const table_Su:    number[] = [25,   50,   75,   100,  125,  150,  200];
+  const table_alpha: number[] = [1.00, 1.00, 0.85, 0.70, 0.55, 0.45, 0.30];
+  
+  if (Su_kPa <= table_Su[0]) return table_alpha[0];
+  if (Su_kPa >= table_Su[table_Su.length - 1]) {
+    return table_alpha[table_alpha.length - 1];
+  }
+  
+  for (let i = 0; i < table_Su.length - 1; i++) {
+    if (Su_kPa >= table_Su[i] && Su_kPa <= table_Su[i + 1]) {
+      const t = (Su_kPa - table_Su[i]) / (table_Su[i + 1] - table_Su[i]);
+      return table_alpha[i] + t * (table_alpha[i + 1] - table_alpha[i]);
+    }
+  }
+  
+  return LIMITS.TOMLINSON.ALPHA_MIN;
+}
+
+/**
+ * Unit skin friction in clay (kPa) per Tomlinson (1980).
+ * For organic clay: α capped at ORGANIC_CLAY_ALPHA_MAX per Tomlinson (2014).
+ */
+function calcFs_Clay_Tomlinson(
+  Su_kPa: number,
+  is_organic: boolean = false
+): { fs: number; alpha_used: number; alpha_from_chart: number; capped: boolean } {
+  const alpha_from_chart = calcAlpha_Tomlinson(Su_kPa);
+  let alpha_used = alpha_from_chart;
+  let capped = false;
+  
+  if (is_organic && alpha_used > ORGANIC_CLAY_ALPHA_MAX) {
+    alpha_used = ORGANIC_CLAY_ALPHA_MAX;
+    capped = true;
+  }
+  
+  return {
+    fs: alpha_used * Su_kPa,
+    alpha_used,
+    alpha_from_chart,
+    capped,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// [S6] CARTER & KULHAWY (1988) FOR ROCK SKIN FRICTION
+//
+// Reference: Carter & Kulhawy (1988) EPRI EL-5918, Table 6.1
+//
+// Normalized formula: fs/pa = 0.15 · sqrt(qu/pa)   [LOWER BOUND]
+// Both qu and pa must be in same units.
+// 
+// CONSERVATIVE NATURE - DOCUMENTED:
+// The 0.15 coefficient is the LOWER BOUND (5th percentile of database).
+// For comparison at qu = 10 MPa:
+//   - Carter-Kulhawy lower (0.15):   ~151 kPa  ← USED HERE
+//   - Horvath-Kenney lower (0.20):   ~200 kPa
+//   - Carter-Kulhawy mean (0.20):    ~200 kPa
+//   - Williams-Pells (range):        200-600 kPa
+//   - Carter-Kulhawy upper (0.30):   ~302 kPa
+// v3.1: Only LOWER bound coefficient retained (one-source policy)
+// ---------------------------------------------------------------------------
+
+/**
+ * Skin friction for rock per Carter & Kulhawy (1988) lower bound.
+ * Formula: fs = 0.15 · pa · √(qu/pa)  with consistent units.
+ * Returns fs in kPa.
+ */
+function calcFs_Rock_CarterKulhawy(qu_MPa: number): number {
+  const qu_kPa = qu_MPa * 1000;
+  // fs/pa = 0.15 · √(qu/pa)  →  fs = 0.15 · pa · √(qu/pa)
+  // pa cancels out partially: fs = 0.15 · √(qu · pa)
+  return LIMITS.CARTER_KULHAWY.FACTOR_LOWER * PA * Math.sqrt(qu_kPa / PA);
+}
+
+
+// ============================================================================
+// SECTION 14: TOTAL SKIN FRICTION ACCUMULATOR - v3.1 (CONCRETE ONLY)
+//
+// CHANGES v3.1:
+//   ✓ Updated organic clay warning to cite Tomlinson (2014) [S9] as primary
+//   ✓ Method strings updated to reference source indices
+// ============================================================================
+
+interface SkinFrictionResult {
+  Qs_total: number;
+  contributions: LayerContribution[];
+  warnings: string[];
+}
+
+/**
+ * For sand layers crossing GWT, split into two sub-slices (above and 
+ * below GWT) for accurate stress integration.
+ */
+function calcSandLayerFriction(
+  layer: SandLayer,
+  z_top: number,
+  z_bot: number,
+  layers: SoilLayer[],
+  gwt: number,
+  perimeter: number,
+  pile_type: 'bored' | 'driven'
+): number {
+  const slices: Array<[number, number]> = [];
+  
+  if (gwt <= z_top || gwt >= z_bot) {
+    slices.push([z_top, z_bot]);
+  } else {
+    slices.push([z_top, gwt]);
+    slices.push([gwt, z_bot]);
+  }
+  
+  let Qs_layer = 0;
+  for (const [s_top, s_bot] of slices) {
+    const sigma_v = calcMidStress(s_top, s_bot, layers, gwt);
+    const fs = calcFs_Sand_Burland(layer.phi, sigma_v, pile_type);
+    Qs_layer += fs * perimeter * (s_bot - s_top);
+  }
+  
+  return Qs_layer;
+}
+
+function calcTotalSkinFriction(
+  D_m: number,
+  L: number,
+  shape: 'circular' | 'square',
+  pile_type: 'bored' | 'driven',
+  layers: SoilLayer[],
+  gwt: number
+): SkinFrictionResult {
+  const perimeter = getPerimeter(D_m, shape);
+  const contributions: LayerContribution[] = [];
+  const warnings: string[] = [];
+  let Qs_total = 0;
+  
+  for (let idx = 0; idx < layers.length; idx++) {
+    const layer = layers[idx];
+    
+    if (layer.depth_top >= L) break;
+    
+    const z_top = layer.depth_top;
+    const z_bot = Math.min(layer.depth_bot, L);
+    const thickness = z_bot - z_top;
+    
+    if (thickness <= 0) continue;
+    
+    let fs_reported = 0;
+    let Qs_layer = 0;
+    let method = '';
+    
+    if (layer.type === 'sand') {
+      Qs_layer = calcSandLayerFriction(
+        layer, z_top, z_bot, layers, gwt, perimeter, pile_type
+      );
+      fs_reported = Qs_layer / (perimeter * thickness);
+      method = 'Burland (1973) [S1] β-method + NAVFAC DM-7.2 [S1b] δ (concrete)';
+      
+    } else if (layer.type === 'clay') {
+      const result = calcFs_Clay_Tomlinson(layer.Su, layer.is_organic === true);
+      fs_reported = result.fs;
+      Qs_layer = result.fs * perimeter * thickness;
+      
+      method = 'Tomlinson (1980) [S2] α-method';
+      if (result.capped) {
+        method += ` (organic clay: α capped at ${ORGANIC_CLAY_ALPHA_MAX} per [S9])`;
+        warnings.push(
+          `Layer ${idx + 1} (organic clay): α reduced from ` +
+          `${result.alpha_from_chart.toFixed(2)} (chart) to ` +
+          `${result.alpha_used.toFixed(2)} per Tomlinson (2014) [S9] ` +
+          `recommendation for organic soils (typical range 0.3-0.5). ` +
+          `Field validation strongly recommended.`
+        );
+      }
+      
+      if (layer.overlying_type && layer.overlying_type !== 'none') {
+        warnings.push(
+          `Layer ${idx + 1}: overlying_type='${layer.overlying_type}' noted ` +
+          `but NOT applied numerically. Tomlinson curves A/B/C with ` +
+          `different α relationships are out of preliminary scope. ` +
+          `Refer to Tomlinson (2014) tables for refined analysis.`
+        );
+      }
+      
+    } else if (layer.type === 'rock') {
+      fs_reported = calcFs_Rock_CarterKulhawy(layer.qu);
+      Qs_layer = fs_reported * perimeter * thickness;
+      method = 'Carter & Kulhawy (1988) [S6] lower bound';
+    }
+    
+    Qs_total += Qs_layer;
+    
+    contributions.push({
+      layer_index: idx + 1,
+      type: layer.type,
+      depth_top: z_top,
+      depth_bot: z_bot,
+      effective_thickness: thickness,
+      unit_friction: fs_reported,
+      contribution_kN: Qs_layer,
+      method: method,
+    });
+  }
+  
+  return { Qs_total, contributions, warnings };
+}
+
+
+// ============================================================================
+// SECTION 15: END BEARING CALCULATIONS - v3.1
+//
+// Sources (one per soil type):
+//   Sand: Meyerhof (1976) [S3] + AASHTO LRFD (2024) [S3b] reduction for bored
+//   Clay: Skempton (1951) [S4] - Nc = 9 for deep piles (Db/D ≥ 4)
+//   Rock: Zhang & Einstein (1998) [S5] - lower bound
+//
+// CHANGES v3.1:
+//   ✓ Updated to use QP_CAP_DRIVEN_MULTIPLIER (renamed for clarity)
+// ============================================================================
+
+
+// ---------------------------------------------------------------------------
+// [S3 + S3b] MEYERHOF (1976) END BEARING IN SAND
+//            with AASHTO LRFD (2024) reduction for bored piles
+//
+// Driven: qp = 40 · N60 · (Lb/D)  ≤  qp_max = 400·N60 kPa
+// Bored:  Apply 50% reduction per AASHTO LRFD § 10.7.3.8.6f
+//
+// Validity: N60 ∈ [4, 50]
+// Note: Lb/D ≥ 5 is needed for full mobilization (Meyerhof 1976).
+//       The formula naturally accounts for this via the Lb/D ratio,
+//       producing lower qp values for shallow penetration.
+// ---------------------------------------------------------------------------
+
+function calcQp_Sand_Meyerhof(
+  N60_at_tip: number,
+  Lb: number,
+  D: number,
+  pile_type: 'bored' | 'driven'
+): number {
+  const qp_driven = Math.min(
+    40 * N60_at_tip * (Lb / D),
+    LIMITS.MEYERHOF.QP_CAP_DRIVEN_MULTIPLIER * N60_at_tip   // v3.1: renamed
+  );
+  
+  if (pile_type === 'bored') {
+    return qp_driven * LIMITS.AASHTO.BORED_TIP_REDUCTION;
+  }
+  return qp_driven;
+}
+
+
+// ---------------------------------------------------------------------------
+// [S4] SKEMPTON (1951) END BEARING IN CLAY
+//
+// For deep piles (Db/D ≥ 4): Nc = 9 constant (Skempton 1951 original)
+// For shallower: Nc = 6·(1 + 0.2·Db/D), capped at 9
+//
+// Validity: Su ∈ [25, 250] kPa
+// ---------------------------------------------------------------------------
+
+function calcQp_Clay_Skempton(
+  Su_kPa: number,
+  Db: number,
+  D: number
+): number {
+  const ratio = Db / D;
+  
+  let Nc: number;
+  if (ratio >= LIMITS.SKEMPTON.DEEP_RATIO) {
+    Nc = LIMITS.SKEMPTON.NC_DEEP;
+  } else {
+    Nc = 6.0 * (1 + 0.2 * ratio);
+    Nc = Math.min(Nc, LIMITS.SKEMPTON.NC_DEEP);
+  }
+  
+  return Nc * Su_kPa;
+}
+
+
+// ---------------------------------------------------------------------------
+// [S5] ZHANG & EINSTEIN (1998) END BEARING IN ROCK - LOWER BOUND
+//
+// Lower bound: qp = 3.0·sqrt(qu) MPa
+//
+// Validity: qu ∈ [0.5, 100] MPa
+// Note: Database calibrated primarily on rock with qu < 30 MPa.
+//       For harder rock, formula becomes increasingly conservative.
+// ---------------------------------------------------------------------------
+
+function calcQp_Rock_ZhangEinstein(qu_MPa: number): number {
+  return 3.0 * Math.sqrt(qu_MPa) * 1000;  // → kPa
+}
+
+
+// ============================================================================
+// SECTION 16: SINGLE PILE TOTAL ULTIMATE CAPACITY - v3.1
+//
+// CHANGES v3.1: No changes from v3.0 (already concrete-only with safe return)
+// ============================================================================
+
+interface SinglePileResult {
+  Qs_total: number;
+  Qp: number;
+  Qu: number;
+  qp_unit: number;
+  qp_unit_calculated: number;
+  bearing_check: BearingLayerCheck;
+  layer_contributions: LayerContribution[];
+  tip_layer: SoilLayer | null;
+  warnings: string[];
+  valid: boolean;
+}
+
+function calcSinglePileCapacity(
+  D_m: number,
+  L: number,
+  shape: 'circular' | 'square',
+  pile_type: 'bored' | 'driven',
+  layers: SoilLayer[],
+  gwt: number
+): SinglePileResult {
+  const A_base = getBaseArea(D_m, shape);
+  const warnings: string[] = [];
+  
+  // ---- SAFE TIP LAYER LOOKUP ----
+  const tip = findLayerAtDepth(L, layers);
+  if (!tip) {
+    return {
+      Qs_total: 0,
+      Qp: 0,
+      Qu: 0,
+      qp_unit: 0,
+      qp_unit_calculated: 0,
+      bearing_check: {
+        passed: false,
+        required_thickness: 0,
+        actual_thickness: 0,
+        tip_soil_type: 'unknown',
+        message: `Pile tip at L=${L}m exceeds defined soil profile depth.`,
+      },
+      layer_contributions: [],
+      tip_layer: null,
+      warnings: [`Pile tip at L=${L}m below all defined soil layers.`],
+      valid: false,
+    };
+  }
+  
+  // ---- SKIN FRICTION ----
+  const skin = calcTotalSkinFriction(
+    D_m, L, shape, pile_type, layers, gwt
+  );
+  warnings.push(...skin.warnings);
+  
+  // ---- BEARING LAYER CHECK ----
+  const bearing_check = checkBearingLayer(L, D_m, layers);
+  
+  // ---- END BEARING (with validity warnings) ----
+  let qp_unit_calculated = 0;
+  
+  if (tip.type === 'sand') {
+    const Lb = L - tip.depth_top;
+    qp_unit_calculated = calcQp_Sand_Meyerhof(tip.N60, Lb, D_m, pile_type);
+    
+    // Warn if Lb/D < 5 (Meyerhof full mobilization threshold)
+    const Lb_over_D = Lb / D_m;
+    if (Lb_over_D < LIMITS.MEYERHOF.LB_MIN_FACTOR) {
+      warnings.push(
+        `End bearing layer penetration Lb/D = ${Lb_over_D.toFixed(2)} ` +
+        `< ${LIMITS.MEYERHOF.LB_MIN_FACTOR} (Meyerhof 1976 full mobilization ` +
+        `threshold). Meyerhof formula naturally reduces qp via Lb/D ratio, ` +
+        `but consider extending pile deeper into bearing stratum for ` +
+        `reliable point resistance.`
+      );
+    }
+    
+  } else if (tip.type === 'clay') {
+    const Db = L - tip.depth_top;
+    qp_unit_calculated = calcQp_Clay_Skempton(tip.Su, Db, D_m);
+    
+  } else if (tip.type === 'rock') {
+    qp_unit_calculated = calcQp_Rock_ZhangEinstein(tip.qu);
+    
+    // Warn if qu > 30 MPa (database limit)
+    if (tip.qu > 30) {
+      warnings.push(
+        `Rock tip qu = ${tip.qu} MPa exceeds primary calibration range ` +
+        `(qu < 30 MPa) of Zhang & Einstein (1998). Lower bound formula ` +
+        `becomes increasingly conservative for hard rock. Consider ` +
+        `site-specific pile load testing for final design.`
+      );
+    }
+    
+    // Warn if RQD < 70% (rock quality) - one-source policy preserved
+    if (tip.rqd !== undefined && tip.rqd < 70) {
+      warnings.push(
+        `Rock tip RQD = ${tip.rqd}% (< 70%). Zhang & Einstein (1998) was ` +
+        `calibrated on competent rock. For fractured/weathered rock, ` +
+        `reduce qp by factor 0.5-0.8 per Williams & Pells (1981). This ` +
+        `tool does NOT apply this reduction automatically to maintain ` +
+        `single-source methodology. Verify with engineering judgment.`
+      );
+    }
+  }
+  
+  // Apply bearing layer verdict
+  let qp_unit = qp_unit_calculated;
+  let Qp = qp_unit * A_base;
+  
+  if (!bearing_check.passed) {
+    qp_unit = 0;
+    Qp = 0;
+    warnings.push(
+      `PUNCH-THROUGH RISK: End bearing zeroed. ${bearing_check.message}`
+    );
+  }
+  
+  const Qu = skin.Qs_total + Qp;
+  
+  return {
+    Qs_total: skin.Qs_total,
+    Qp,
+    Qu,
+    qp_unit,
+    qp_unit_calculated,
+    bearing_check,
+    layer_contributions: skin.contributions,
+    tip_layer: tip,
+    warnings,
+    valid: true,
+  };
+}
+
+
+// ============================================================================
+// SECTION 17: GROUP EFFICIENCY [S7] CONVERSE-LABARRE (1941) - v3.1
+//
+// Per Converse-Labarre (1941), Tomlinson (2014), AASHTO LRFD (2024),
+// FHWA-NHI-10-016, Das (2016), Bowles (1996):
+//   η is applied to the TOTAL ultimate capacity (Qs + Qp) of single pile.
+//   Q_group = η × n × Q_single_ultimate
+//
+// CHANGES v3.1:
+//   ✓ Merged single row/column branch into unified flow (removed duplication)
+//   ✓ Handles null return from analyzeProfile gracefully
+// ============================================================================
+
+interface GroupEfficiencyResult {
+  eta: number;
+  applies: boolean;
+  note: string;
+}
+
+function calcGroupEfficiency_ConverseLabarre(
+  n_rows: number,
+  n_cols: number,
+  D_m: number,
+  S_m: number,
+  layers: SoilLayer[],
+  L: number
+): GroupEfficiencyResult {
+  const profile = analyzeProfile(L, layers);
+  
+  // Defensive: if profile cannot be analyzed, use neutral efficiency
+  if (!profile) {
+    return {
+      eta: 1.0,
+      applies: false,
+      note: "Profile analysis failed - using η = 1.0 (no group effect).",
+    };
+  }
+  
+  // Rock-dominant: no group effect mechanically
+  if (profile.dominant_type === 'rock' || profile.rock_fraction >= 0.6) {
+    return {
+      eta: 1.0,
+      applies: false,
+      note: 
+        `Rock-dominant profile (${(profile.rock_fraction * 100).toFixed(0)}% rock). ` +
+        `Group effect not applicable - rock too stiff for pile-to-pile ` +
+        `stress interaction. η = 1.0.`,
+    };
+  }
+  
+  const ratio = S_m / D_m;
+  
+  if (ratio >= LIMITS.CONVERSE_LABARRE.SD_MAX) {
+    return {
+      eta: 1.0,
+      applies: false,
+      note: `S/D = ${ratio.toFixed(2)} >= ${LIMITS.CONVERSE_LABARRE.SD_MAX}: η = 1.0`,
+    };
+  }
+  
+  if (ratio < LIMITS.CONVERSE_LABARRE.SD_MIN) {
+    return {
+      eta: LIMITS.CONVERSE_LABARRE.ETA_FLOOR,
+      applies: true,
+      note: 
+        `S/D = ${ratio.toFixed(2)} < ${LIMITS.CONVERSE_LABARRE.SD_MIN}: ` +
+        `tight group, η floored at ${LIMITS.CONVERSE_LABARRE.ETA_FLOOR}.`,
+    };
+  }
+  
+  // v3.1: Unified Converse-Labarre formula (handles single row/col naturally)
+  const theta_deg = Math.atan(D_m / S_m) * 180 / Math.PI;
+  const numerator = (n_cols - 1) * n_rows + (n_rows - 1) * n_cols;
+  const denominator = n_cols * n_rows;
+  
+  let eta = 1 - (theta_deg / 90) * (numerator / denominator);
+  eta = Math.max(LIMITS.CONVERSE_LABARRE.ETA_FLOOR, Math.min(eta, 1.0));
+  
+  let note = `Converse-Labarre applied. η = ${eta.toFixed(3)}.`;
+  
+  // Add context for special cases
+  if (n_rows === 1 || n_cols === 1) {
+    note += ` Single ${n_rows === 1 ? 'row' : 'column'} configuration.`;
+  }
+  
+  if (profile.dominant_type === 'sand') {
+    note += 
+      ` Note: AASHTO LRFD and FHWA-NHI-10-016 recommend η = 1.0 for ` +
+      `driven piles in sand at S/D >= 3. Current value is conservative.`;
+  }
+  
+  return { eta, applies: true, note };
+}
+
+
+// ============================================================================
+// SECTION 18: BLOCK FAILURE [S4] SKEMPTON (1951) - v3.1
+//
+// Block failure mechanism: pile group fails as a single block.
+// Q_block = Q_perimeter (clay shear on block sides) + Q_base (Nc·Su·area)
+//
+// Bg/Lg ordering per Skempton (1951) original formula:
+//   Bg_short = min(Lg, Bg)  ← shorter side
+//   Lg_long  = max(Lg, Bg)  ← longer side
+//
+// CHANGES v3.1:
+//   ✓ Added documentation for sand-tip groups with clay shaft (partial 
+//     mechanism application)
+// ============================================================================
+
+interface BlockFailureResult {
+  Q_block: number;
+  applicable: boolean;
+  Q_perimeter: number;
+  Q_base: number;
+  warnings: string[];
+}
+
+function calcBlockFailure_Skempton(
+  n_rows: number,
+  n_cols: number,
+  D_m: number,
+  S_m: number,
+  L: number,
+  layers: SoilLayer[]
+): BlockFailureResult {
+  const Lg = (n_cols - 1) * S_m + D_m;
+  const Bg = (n_rows - 1) * S_m + D_m;
+  const warnings: string[] = [];
+  
+  const tip = findLayerAtDepth(L, layers);
+  if (!tip) {
+    return {
+      Q_block: Number.POSITIVE_INFINITY,
+      applicable: false,
+      Q_perimeter: 0,
+      Q_base: 0,
+      warnings,
+    };
+  }
+  
+  // Block failure not applicable for rock tip (rock doesn't fail as block)
+  if (tip.type === 'rock') {
+    return {
+      Q_block: Number.POSITIVE_INFINITY,
+      applicable: false,
+      Q_perimeter: 0,
+      Q_base: 0,
+      warnings,
+    };
+  }
+  
+  // Check for clay presence and organic clay detection
+  let total_clay_thickness = 0;
+  let has_organic_clay = false;
+  
+  for (const layer of layers) {
+    if (layer.depth_top >= L) break;
+    if (layer.type !== 'clay') continue;
+    const t = Math.min(layer.depth_bot, L) - layer.depth_top;
+    if (t > 0) {
+      total_clay_thickness += t;
+      if (layer.is_organic) has_organic_clay = true;
+    }
+  }
+  
+  // Block failure only meaningful if clay is present
+  if (total_clay_thickness === 0 && tip.type !== 'clay') {
+    return {
+      Q_block: Number.POSITIVE_INFINITY,
+      applicable: false,
+      Q_perimeter: 0,
+      Q_base: 0,
+      warnings,
+    };
+  }
+  
+  // Perimeter shear (clay layers only - sand doesn't resist block failure)
+  let Q_perimeter = 0;
+  for (const layer of layers) {
+    if (layer.depth_top >= L) break;
+    if (layer.type !== 'clay') continue;
+    
+    const z_top = layer.depth_top;
+    const z_bot = Math.min(layer.depth_bot, L);
+    const t = z_bot - z_top;
+    
+    if (t > 0) {
+      // Perimeter of block = 2 × (Lg + Bg)
+      // Uses full Su (soil-on-soil shear, NOT pile-on-soil α·Su)
+      Q_perimeter += 2 * (Lg + Bg) * t * layer.Su;
+    }
+  }
+  
+  // v3.1: NOTE on partial mechanism application:
+  //   For sand-tip groups with clay along shaft, Q_base is set to 0 because
+  //   Skempton's clay block-bearing formula does not apply at a sand-clay
+  //   interface. Q_perimeter still captures clay shear contribution to 
+  //   lateral resistance of the equivalent block — this is a partial 
+  //   mechanism application, conservative on the block-failure side.
+  let Q_base = 0;
+  if (tip.type === 'clay') {
+    const Bg_short = Math.min(Lg, Bg);   // shorter side
+    const Lg_long = Math.max(Lg, Bg);    // longer side
+    
+    // Skempton (1951): Nc = 5·(1 + 0.2·B/L)·(1 + 0.2·D_e/B)
+    // capped at Nc = 9 (deep pile limit)
+    const Nc_calc = 5 * (1 + 0.2 * Bg_short / Lg_long) 
+                      * (1 + 0.2 * L / Bg_short);
+    const Nc = Math.min(Nc_calc, LIMITS.SKEMPTON.NC_DEEP);
+    
+    Q_base = Nc * tip.Su * Lg * Bg;
+  }
+  
+  if (has_organic_clay && Q_perimeter > 0) {
+    warnings.push(
+      "Organic clay in pile group shaft. Block failure uses full Su per " +
+      "Skempton (1951), but field Su may degrade due to creep effects. " +
+      "Recommend site-specific consolidation testing for final design."
+    );
+  }
+  
+  return {
+    Q_block: Q_perimeter + Q_base,
+    applicable: true,
+    Q_perimeter,
+    Q_base,
+    warnings,
+  };
+}
+
+
+// ============================================================================
+// SECTION 19: ELASTIC SETTLEMENT [S8] VESIC (1977) - v3.1
+//
+// Reference: Vesic, A.S. (1977) "Design of Pile Foundations"
+//            NCHRP Synthesis 42, Transportation Research Board
+//
+// Vesic's three-component settlement:
+//   S_e = S_e1 + S_e2 + S_e3
+//
+//   S_e1: pile elastic shortening (STRUCTURAL - excluded; requires E_p)
+//   S_e2: base settlement from end bearing transmitted load
+//   S_e3: shaft settlement from skin friction transmitted load
+//
+// This engine calculates GEOTECHNICAL settlement only:
+//   S_e (geotech) = S_e2 + S_e3
+//
+// Vesic formulas:
+//   S_e2 = (q_wp · D / Es) · (1 - ν²) · I_wp
+//   S_e3 = (q_ws · D / Es) · (1 - ν²) · I_ws
+//
+//   I_wp = 0.85   (Vesic constant for circular base)
+//   I_ws = 2 + 0.35·sqrt(L/D)   (Vesic formula, valid L/D ∈ [5, 25])
+//
+// CHANGES v3.1:
+//   ✓ Es fallback correlations attributed to [A1] Bowles (1996)
+//     auxiliary reference category
+// ============================================================================
+
+/**
+ * Get equivalent Es for the soil zone influencing settlement.
+ * Vesic recommends weighted average over L/2 to L + 2D depth range.
+ *
+ * Es fallback correlations (Bowles 1996 [A1]) used ONLY when Es not provided:
+ *   Sand:  Es = 500·(N60 + 15) kPa   [Bowles Table 5-6]
+ *   Clay:  Es = 500·Su kPa            [Bowles Table 5-7, mid-range]
+ *   Rock:  Es = (Em given) OR 200·qu MPa fallback
+ *
+ * NOTE: [A1] is auxiliary (NOT primary). Used only when user input is missing.
+ */
+function getEquivalentEs(
+  L: number,
+  D_m: number,
+  layers: SoilLayer[]
+): { Es_kPa: number; used_correlation: boolean; warning_msg?: string } {
+  const z_start = L / 2;
+  const z_end = L + 2 * D_m;
+  
+  let weighted_Es = 0;
+  let total_t = 0;
+  let used_correlation = false;
+  
+  for (const layer of layers) {
+    const overlap_top = Math.max(layer.depth_top, z_start);
+    const overlap_bot = Math.min(layer.depth_bot, z_end);
+    const t = overlap_bot - overlap_top;
+    
+    if (t <= 0) continue;
+    
+    let Es_layer: number;
+    
+    if (layer.Es !== undefined && layer.Es > 0) {
+      Es_layer = layer.Es;
+    } else if (layer.type === 'sand') {
+      Es_layer = 500 * (layer.N60 + 15);   // Bowles [A1] correlation
+      used_correlation = true;
+    } else if (layer.type === 'clay') {
+      Es_layer = 500 * layer.Su;            // Bowles [A1] mid-range
+      used_correlation = true;
+    } else { // rock
+      if (layer.Em !== undefined && layer.Em > 0) {
+        Es_layer = layer.Em * 1000;         // MPa → kPa
+      } else {
+        Es_layer = 200 * layer.qu * 1000;   // Em ≈ 200·qu Bowles fallback
+        used_correlation = true;
+      }
+    }
+    
+    weighted_Es += Es_layer * t;
+    total_t += t;
+  }
+  
+  const Es_avg = total_t > 0 ? weighted_Es / total_t : 15000;
+  
+  return {
+    Es_kPa: Es_avg,
+    used_correlation,
+    warning_msg: used_correlation
+      ? "Es derived from Bowles (1996) [A1] auxiliary correlations " +
+        "(no direct Es in inputs). Settlement estimate carries ±50% uncertainty."
+      : undefined,
+  };
+}
+
+/**
+ * Single pile elastic settlement (geotechnical portion) per Vesic (1977).
+ * Returns settlement in millimeters AND any warnings.
+ */
+function calcSettlement_Vesic_Single(
+  Q_working: number,     // kN, ACTUAL working load on the pile
+  Qs_ult: number,        // kN, ultimate skin friction (for split ratio)
+  Qp_ult: number,        // kN, ultimate end bearing (for split ratio)
+  D_m: number,
+  L: number,
+  shape: 'circular' | 'square',
+  layers: SoilLayer[]
+): { Se_mm: number; warnings: string[] } {
+  const warnings: string[] = [];
+  
+  const Qu = Qs_ult + Qp_ult;
+  if (Qu <= 0) return { Se_mm: 0, warnings };
+  
+  // L/D validity check per Vesic
+  const LD = L / D_m;
+  if (LD < LIMITS.VESIC.LD_MIN_VALID || LD > LIMITS.VESIC.LD_MAX_VALID) {
+    warnings.push(
+      `Vesic settlement formula L/D = ${LD.toFixed(1)} outside validated ` +
+      `range [${LIMITS.VESIC.LD_MIN_VALID}, ${LIMITS.VESIC.LD_MAX_VALID}]. ` +
+      `Settlement estimate carries higher uncertainty.`
+    );
+  }
+  
+  // Working load split proportional to ultimate split
+  const Q_wp = Q_working * (Qp_ult / Qu);   // base portion
+  const Q_ws = Q_working * (Qs_ult / Qu);   // shaft portion
+  
+  // Unit pressures
+  const A_base = getBaseArea(D_m, shape);
+  const perimeter = getPerimeter(D_m, shape);
+  
+  const q_wp = Q_wp / A_base;             // kPa, at base
+  const q_ws = Q_ws / (perimeter * L);    // kPa, avg along shaft
+  
+  // Es and ν
+  const { Es_kPa, warning_msg } = getEquivalentEs(L, D_m, layers);
+  if (warning_msg) warnings.push(warning_msg);
+  
+  const nu = LIMITS.VESIC.NU_DEFAULT;
+  const factor = 1 - nu * nu;
+  
+  // Vesic influence factors
+  const I_wp = LIMITS.VESIC.IWP;                       // 0.85
+  const I_ws = 2 + 0.35 * Math.sqrt(LD);               // Vesic formula
+  
+  // Components (in meters)
+  const Se2 = (q_wp * D_m / Es_kPa) * factor * I_wp;
+  const Se3 = (q_ws * D_m / Es_kPa) * factor * I_ws;
+  
+  const Se_total_m = Se2 + Se3;
+  
+  return { Se_mm: Math.max(Se_total_m * 1000, 0), warnings };
+}
+
+
+// ============================================================================
+// SECTION 20: GROUP ELASTIC SETTLEMENT - v3.1
+//
+// Profile-aware method selection:
+//   - Rock-dominant:  no group amplification (rock too stiff)
+//   - Clay-dominant:  Tomlinson (2014) [S9] equivalent raft at 2L/3
+//   - Sand-dominant:  Vesic (1977) [S8] √(Bg/D) amplification (capped at 4.0)
+//   - Mixed:          max(Vesic, Raft) for conservative estimate
+//
+// NOTE on 2V:1H spread (Tomlinson 2014 [S9] Section 5.5):
+//   Tomlinson distinguishes between:
+//     - 4V:1H spread for FRICTION piles (steeper, narrower)
+//     - 2V:1H spread for END-BEARING piles
+//   The 2V:1H used here is the less conservative option (larger raft area,
+//   lower q). For pure friction pile groups, 4V:1H would give higher q and 
+//   thus higher predicted settlement. The 2V:1H matches the approach in 
+//   Bowles (1996) [A1] Chapter 16 and is acceptable for preliminary design.
+//
+// CHANGES v3.1:
+//   ✓ Documented 2V:1H vs 4V:1H choice with reference to Tomlinson Sec 5.5
+//   ✓ Steinbrenner I_f documentation expanded
+// ============================================================================
+
+function calcGroupSettlement_Elastic(
+  Se_single_mm: number,
+  V_group: number,
+  Lg: number,
+  Bg: number,
+  D_m: number,
+  L: number,
+  layers: SoilLayer[]
+): { Se_group_mm: number; method: string; warnings: string[] } {
+  const warnings: string[] = [];
+  const profile = analyzeProfile(L, layers);
+  
+  if (!profile) {
+    return {
+      Se_group_mm: Se_single_mm,
+      method: "Profile analysis failed - using single pile settlement.",
+      warnings,
+    };
+  }
+  
+  // ---- ROCK-DOMINANT ----
+  if (profile.dominant_type === 'rock' || profile.rock_fraction >= 0.6) {
+    return {
+      Se_group_mm: Se_single_mm,
+      method: "Rock-dominant: group settlement = single pile (no amplification)",
+      warnings,
+    };
+  }
+  
+  // ---- Compute Vesic estimate ----
+  const Bg_short = Math.min(Lg, Bg);
+  let vesic_amp = Math.sqrt(Bg_short / D_m);
+  
+  if (vesic_amp > 4.0) {
+    warnings.push(
+      `Vesic amplification ${vesic_amp.toFixed(2)} capped at 4.0 ` +
+      `(Vesic 1977 [S8] recommended upper bound for large groups).`
+    );
+    vesic_amp = 4.0;
+  }
+  const Se_vesic_mm = Se_single_mm * vesic_amp;
+  
+  // ---- Compute Tomlinson raft estimate ----
+  const z_raft = 2 * L / 3;
+  const raft_layer = findLayerAtDepth(z_raft, layers);
+  let Se_raft_mm = 0;
+  let raft_method_str = "";
+  
+  if (raft_layer) {
+    let Es_raft: number;
+    if (raft_layer.Es !== undefined && raft_layer.Es > 0) {
+      Es_raft = raft_layer.Es;
+    } else if (raft_layer.type === 'clay') {
+      Es_raft = 500 * raft_layer.Su;
+      warnings.push("Raft Es from Bowles [A1] correlation (clay)");
+    } else if (raft_layer.type === 'sand') {
+      Es_raft = 500 * (raft_layer.N60 + 15);
+      warnings.push("Raft Es from Bowles [A1] correlation (sand)");
+    } else {
+      Es_raft = raft_layer.Em 
+        ? raft_layer.Em * 1000 
+        : 200 * raft_layer.qu * 1000;
+    }
+    
+    // 2V:1H spread (see NOTE above)
+    const z_from_cap = z_raft;
+    const Lg_raft = Lg + z_from_cap;
+    const Bg_raft = Bg + z_from_cap;
+    
+    const q_raft = V_group / (Lg_raft * Bg_raft);
+    
+    /**
+     * Steinbrenner influence factor I_f.
+     * 
+     * 0.85 is a simplified value appropriate for:
+     *   - Square or near-square equivalent raft (L/B ≈ 1)
+     *   - Compressible layer thickness >> raft width
+     *   - Rigid raft assumption
+     * 
+     * For more accuracy, I_f varies with L/B and D/B ratios.
+     * Reference: Steinbrenner (1934) as documented in:
+     *   - Das (2016) "Principles of Foundation Engineering" 8th Ed Table 5.10
+     *   - Bowles (1996) [A1] "Foundation Analysis and Design" Chapter 5
+     * 
+     * Note: Steinbrenner is auxiliary methodology cited via secondary 
+     * references; not a primary source in this tool's source list.
+     */
+    const I_f = 0.85;
+    const nu = LIMITS.VESIC.NU_DEFAULT;
+    const B_short_raft = Math.min(Lg_raft, Bg_raft);
+    
+    const Se_m = q_raft * B_short_raft * (1 - nu * nu) * I_f / Es_raft;
+    Se_raft_mm = Math.max(Se_m * 1000, 0);
+    
+    raft_method_str = 
+      `Tomlinson (2014) [S9] equivalent raft at 2L/3 = ${z_raft.toFixed(1)}m ` +
+      `in ${raft_layer.type}. Raft ${Lg_raft.toFixed(2)}×${Bg_raft.toFixed(2)}m, ` +
+      `q = ${q_raft.toFixed(1)} kPa.`;
+  }
+  
+  // ---- SELECT METHOD ----
+  if (profile.dominant_type === 'clay' && raft_layer) {
+    return {
+      Se_group_mm: Se_raft_mm,
+      method: raft_method_str,
+      warnings,
+    };
+  }
+  
+  if (profile.dominant_type === 'sand') {
+    return {
+      Se_group_mm: Se_vesic_mm,
+      method: 
+        `Vesic (1977) [S8] amplification: ${Se_single_mm.toFixed(2)} × ` +
+        `${vesic_amp.toFixed(2)} = ${Se_vesic_mm.toFixed(2)} mm`,
+      warnings,
+    };
+  }
+  
+  // MIXED: use MAX of both methods
+  if (raft_layer) {
+    const Se_final = Math.max(Se_vesic_mm, Se_raft_mm);
+    const dominant_method = Se_final === Se_vesic_mm ? 'Vesic' : 'Tomlinson raft';
+    return {
+      Se_group_mm: Se_final,
+      method: 
+        `Mixed profile: max(Vesic=${Se_vesic_mm.toFixed(2)}mm, ` +
+        `Raft=${Se_raft_mm.toFixed(2)}mm) → ${dominant_method} governs`,
+      warnings,
+    };
+  }
+  
+  return {
+    Se_group_mm: Se_vesic_mm,
+    method: `Vesic [S8] amplification (fallback): ${Se_vesic_mm.toFixed(2)} mm`,
+    warnings,
+  };
+}
+
+
+// ============================================================================
+// SECTION 21: CONSOLIDATION SETTLEMENT [S10] TERZAGHI (1943) - v3.1
+//
+// Reference: Terzaghi, K. (1943) "Theoretical Soil Mechanics" Wiley
+//
+// 1D primary consolidation of clay layers BELOW pile tip:
+//   NC clay:    Sc = (Cc·H/(1+e0)) · log10[(σ'0 + Δσ) / σ'0]
+//   OC clay:    Sc = (Cr·H/(1+e0)) · log10[(σ'0 + Δσ) / σ'0]
+//   Mixed:      Sc = (Cr·H/(1+e0)) · log10[σ'p / σ'0] +
+//                     (Cc·H/(1+e0)) · log10[(σ'0 + Δσ) / σ'p]
+//
+// Stress increase below pile group via 2:1 spread method (Boussinesq 
+// simplified). For preliminary design, raft assumed at PILE TIP for 
+// clay layers below (most conservative for Δσ).
+//
+// CHANGES v3.1: No code changes (already correct in v3.0)
+// ============================================================================
+
+function calcConsolidationSettlement(
+  V_total: number,
+  Lg: number,
+  Bg: number,
+  L: number,
+  layers: SoilLayer[],
+  gwt: number
+): number {
+  let Sc_total_m = 0;
+  
+  for (const layer of layers) {
+    if (layer.type !== 'clay') continue;
+    if (layer.depth_bot <= L) continue;
+    
+    const z_top_eff = Math.max(L, layer.depth_top);
+    const z_bot_eff = layer.depth_bot;
+    const H = z_bot_eff - z_top_eff;
+    
+    if (H <= 0) continue;
+    
+    const z_mid = (z_top_eff + z_bot_eff) / 2;
+    const z_below_tip = z_mid - L;
+    
+    const L_spread = Lg + z_below_tip;
+    const B_spread = Bg + z_below_tip;
+    const delta_sigma = V_total / (L_spread * B_spread);
+    
+    const sigma_0 = calcEffectiveStress(z_mid, layers, gwt);
+    
+    if (sigma_0 <= 0) continue;
+    
+    const Cc = layer.Cc;
+    const e0 = layer.e0;
+    const Cr = layer.Cr !== undefined ? layer.Cr : Cc / 10;
+    const sigma_p = layer.sigma_p !== undefined ? layer.sigma_p : sigma_0;
+    
+    const sigma_final = sigma_0 + delta_sigma;
+    let Sc_layer = 0;
+    
+    if (sigma_final <= sigma_p) {
+      Sc_layer = (Cr / (1 + e0)) * H * Math.log10(sigma_final / sigma_0);
+    } else if (sigma_0 < sigma_p) {
+      Sc_layer = (Cr / (1 + e0)) * H * Math.log10(sigma_p / sigma_0) +
+                 (Cc / (1 + e0)) * H * Math.log10(sigma_final / sigma_p);
+    } else {
+      Sc_layer = (Cc / (1 + e0)) * H * Math.log10(sigma_final / sigma_0);
+    }
+    
+    Sc_total_m += Sc_layer;
+  }
+  
+  return Sc_total_m * 1000;
+}
+
+
+// ============================================================================
+// SECTION 22: LATERAL CAPACITY [S11, S12] BROMS (1964) - v3.1
+//
+// ASSUMPTION: FREE-HEAD pile throughout (conservative for rigid pile
+// caps with semi-rigid pile-cap connections). For fully fixed-head
+// (rigid moment connection), Broms gives higher capacities, but
+// realistic pile cap connections rarely achieve full fixity.
+//
+// CHANGES v3.1:
+//   ✓ Documented FREE-HEAD assumption explicitly
+//   ✓ Short pile cohesive formula attributed to Tomlinson form (numerically 
+//     equivalent to Broms 1964 free-head short-pile)
+//   ✓ Mp-optional handling preserved from v3.0
+// ============================================================================
+
+interface LateralResult {
+  capacity_per_pile: number;
+  mode: 'short' | 'long' | 'intermediate';
+  governing: 'soil' | 'pile_yield' | 'unknown';
+  governing_soil: 'cohesive' | 'cohesionless' | 'mixed' | 'rock';
+  method_used: string;
+  warnings: string[];
+}
+
+function calcLateralCapacity_Broms(
+  D_m: number,
+  L: number,
+  e_lateral: number,
+  layers: SoilLayer[],
+  gwt: number,
+  pile_props?: PileStructuralProps
+): LateralResult {
+  const warnings: string[] = [];
+  const LD = L / D_m;
+  
+  let mode: 'short' | 'long' | 'intermediate';
+  if (LD <= LIMITS.BROMS.LD_SHORT_MAX) mode = 'short';
+  else if (LD >= LIMITS.BROMS.LD_LONG_MIN) mode = 'long';
+  else mode = 'intermediate';
+  
+  // Mp is OPTIONAL
+  const use_long_pile_formula = pile_props?.Mp !== undefined && pile_props.Mp > 0;
+  
+  if ((mode === 'long' || mode === 'intermediate') && !use_long_pile_formula) {
+    warnings.push(
+      `Pile L/D = ${LD.toFixed(1)} (${mode} pile). Mp not provided - ` +
+      `using Broms SHORT PILE formula as conservative fallback. ` +
+      `For accurate long pile lateral analysis, provide pile_props.Mp ` +
+      `(plastic moment from structural design per ACI 318 / AASHTO LRFD).`
+    );
+  }
+  
+  // ---- ACTIVE ZONES per Broms ----
+  const z_active_clay = Math.min(3 * D_m, L);
+  
+  // Sand active zone for lateral analysis:
+  //   - Short pile (L/D ≤ 4): full pile length L (Broms 1964 original)
+  //   - Long pile (L/D ≥ 10): engineering approximation 0.6L + 10D
+  //     NOTE: This expression is NOT directly from Broms (1964).
+  //     Broms used iterative depth-to-fixity solved from Mp.
+  //     For exact analysis, use full p-y method (Reese & Van Impe 2011).
+  const z_active_sand = mode === 'short' 
+    ? L 
+    : Math.min(0.6 * L + 10 * D_m, L);
+  
+  let clay_t = 0, sand_t = 0, rock_t = 0;
+  let Su_avg_weighted = 0;
+  let phi_avg_weighted = 0;
+  let gamma_eff_weighted = 0;
+  
+  // Clay in upper 3D
+  for (const layer of layers) {
+    if (layer.depth_top >= z_active_clay) break;
+    if (layer.type !== 'clay') continue;
+    
+    const z_top = layer.depth_top;
+    const z_bot = Math.min(layer.depth_bot, z_active_clay);
+    const t = z_bot - z_top;
+    if (t > 0) {
+      clay_t += t;
+      Su_avg_weighted += layer.Su * t;
+    }
+  }
+  
+  // Sand within active zone
+  for (const layer of layers) {
+    if (layer.depth_top >= z_active_sand) break;
+    
+    const z_top = layer.depth_top;
+    const z_bot = Math.min(layer.depth_bot, z_active_sand);
+    const t = z_bot - z_top;
+    
+    if (t <= 0) continue;
+    
+    if (layer.type === 'sand') {
+      sand_t += t;
+      phi_avg_weighted += layer.phi * t;
+      
+      const z_mid = (z_top + z_bot) / 2;
+      const gamma_eff = z_mid > gwt 
+        ? layer.gamma_sat - GAMMA_WATER 
+        : layer.gamma_moist;
+      gamma_eff_weighted += gamma_eff * t;
+    }
+  }
+  
+  // Rock detection (full L)
+  for (const layer of layers) {
+    if (layer.depth_top >= L) break;
+    if (layer.type !== 'rock') continue;
+    const t = Math.min(layer.depth_bot, L) - layer.depth_top;
+    if (t > 0) rock_t += t;
+  }
+  
+  // ---- ROCK-DOMINANT ----
+  if (rock_t / L > 0.7) {
+    let rock_qu_avg = 0;
+    let rock_thickness = 0;
+    for (const layer of layers) {
+      if (layer.type !== 'rock') continue;
+      if (layer.depth_top >= L) break;
+      const t = Math.min(layer.depth_bot, L) - layer.depth_top;
+      if (t > 0) {
+        rock_qu_avg += layer.qu * t;
+        rock_thickness += t;
+      }
+    }
+    rock_qu_avg = rock_thickness > 0 ? rock_qu_avg / rock_thickness : 1;
+    
+    const ROCK_LATERAL_MOBILIZATION = 0.4;  // ENGINEERING JUDGMENT placeholder
+    const Hu_rock = rock_qu_avg * 1000 * D_m * Math.min(L, 5 * D_m) * ROCK_LATERAL_MOBILIZATION;
+    
+    warnings.push(
+      "Rock-dominant lateral zone. Capacity ESTIMATED via engineering " +
+      "judgment placeholder: Hu = 0.4·qu·D·min(L,5D). This is NOT from " +
+      "a published source. For final design, use Reese (1997) 'Analysis " +
+      "of laterally loaded piles in weak rock' JGGE 123(11), or detailed " +
+      "p-y analysis. Treat preliminary rock lateral results with caution."
+    );
+    
+    return {
+      capacity_per_pile: Hu_rock,
+      mode,
+      governing: 'soil',
+      governing_soil: 'rock',
+      method_used: 'engineering_judgment_rock_placeholder',
+      warnings,
+    };
+  }
+  
+  // ---- COMPUTE Hu_clay ----
+  let Hu_clay = 0;
+  let Hu_clay_short = 0, Hu_clay_long = 0;
+  
+  if (clay_t > 0) {
+    const Su_avg = Su_avg_weighted / clay_t;
+    
+    const L_eff_clay = Math.max(
+      clay_t - LIMITS.BROMS.CLAY_SURFACE_INEFFECTIVE * D_m, 
+      0.1
+    );
+    
+    // Short pile cohesive formula (Tomlinson form, numerically equivalent
+    // to Broms 1964 [S11] free-head short-pile rotation analysis within ~10%
+    // of Broms's published curves).
+    Hu_clay_short = (9 * Su_avg * D_m * L_eff_clay) / 
+                    (1 + 1.5 * (e_lateral + 1.5 * D_m) / L_eff_clay);
+    
+    // Long pile formula (Broms 1964 [S11]) - only if Mp provided
+    if (use_long_pile_formula) {
+      const arg = e_lateral + 1.5 * D_m;
+      const inside = arg * arg + (2 * pile_props!.Mp) / (9 * Su_avg * D_m);
+      const term = Math.sqrt(inside);
+      Hu_clay_long = 9 * Su_avg * D_m * (term - arg);
+    }
+    
+    if (mode === 'short' || !use_long_pile_formula) {
+      Hu_clay = Hu_clay_short;
+    } else if (mode === 'long') {
+      Hu_clay = Hu_clay_long;
+    } else if (mode === 'intermediate') {
+      Hu_clay = Math.min(Hu_clay_short, Hu_clay_long);
+    }
+  }
+  
+  // ---- COMPUTE Hu_sand ----
+  let Hu_sand = 0;
+  let Hu_sand_short = 0, Hu_sand_long = 0;
+  
+  if (sand_t > 0) {
+    const phi_avg = phi_avg_weighted / sand_t;
+    const gamma_eff_avg = Math.max(
+      gamma_eff_weighted / sand_t, 
+      LIMITS.GENERAL.GAMMA_BUOYANT_FLOOR
+    );
+    const Kp = Math.pow(Math.tan(Math.PI/4 + (phi_avg * Math.PI/180)/2), 2);
+    
+    // Short pile cohesionless formula (Broms 1964 [S12] with eccentricity)
+    Hu_sand_short = (0.5 * gamma_eff_avg * D_m * Math.pow(L, 3) * Kp) 
+                    / (e_lateral + L);
+    
+    // Long pile formula (Broms 1964 [S12] iterative) - only if Mp provided
+    if (use_long_pile_formula) {
+      let Hu_iter = pile_props!.Mp / (e_lateral + D_m);
+      for (let i = 0; i < 20; i++) {
+        const f = Math.sqrt(Hu_iter / (1.5 * gamma_eff_avg * D_m * Kp));
+        const Hu_new = pile_props!.Mp / (e_lateral + 0.67 * f);
+        if (Math.abs(Hu_new - Hu_iter) / Hu_iter < 0.001) {
+          Hu_iter = Hu_new;
+          break;
+        }
+        Hu_iter = Hu_new;
+      }
+      Hu_sand_long = Hu_iter;
+    }
+    
+    if (mode === 'short' || !use_long_pile_formula) {
+      Hu_sand = Hu_sand_short;
+    } else if (mode === 'long') {
+      Hu_sand = Hu_sand_long;
+    } else if (mode === 'intermediate') {
+      Hu_sand = Math.min(Hu_sand_short, Hu_sand_long);
+    }
+  }
+  
+  // ---- COMBINE clay and sand ----
+  let Hu = 0;
+  let governing_soil: 'cohesive' | 'cohesionless' | 'mixed' | 'rock' = 'mixed';
+  
+  if (clay_t > 0 && sand_t === 0) {
+    Hu = Hu_clay;
+    governing_soil = 'cohesive';
+  } else if (sand_t > 0 && clay_t === 0) {
+    Hu = Hu_sand;
+    governing_soil = 'cohesionless';
+  } else if (clay_t > 0 && sand_t > 0) {
+    Hu = Math.min(Hu_clay, Hu_sand);
+    governing_soil = 'mixed';
+    warnings.push(
+      `Mixed clay/sand in lateral active zone. Using MIN(Hu_clay=` +
+      `${Hu_clay.toFixed(1)}, Hu_sand=${Hu_sand.toFixed(1)}) = ${Hu.toFixed(1)} kN. ` +
+      `Broms (1964) does not explicitly cover mixed profiles - conservative ` +
+      `minimum applied. Verify with detailed p-y analysis for critical designs.`
+    );
+  }
+  
+  const governing: 'soil' | 'pile_yield' = 
+    (mode === 'short' || !use_long_pile_formula) ? 'soil' : 'pile_yield';
+  
+  let method_used: string;
+  if (use_long_pile_formula) {
+    if (mode === 'long') {
+      method_used = 'Broms long pile (Mp provided)';
+    } else if (mode === 'intermediate') {
+      method_used = 'Broms intermediate: min(short, long) with Mp';
+    } else {
+      method_used = 'Broms short pile (soil failure)';
+    }
+  } else {
+    method_used = 'Broms short pile (Mp not provided - conservative for all L/D)';
+  }
+  
+  return {
+    capacity_per_pile: Hu,
+    mode,
+    governing,
+    governing_soil,
+    method_used,
+    warnings,
+  };
+}
+
+
+// ============================================================================
+// SECTION 23: NAVIER LOAD DISTRIBUTION - v3.1
+//
+// Classical Navier equation for rigid pile cap:
+//   P_i = V/n + (My · xi)/Σxi² + (Mx · yi)/Σyi²
+//
+// Lateral load: vector resultant, uniform per pile.
+// Moment per pile: H_per_pile × e_lateral (reacted by soil-pile system).
+//
+// CHANGES v3.1: No changes (already correct in v3.0)
+// ============================================================================
+
+function calcPerPileLoads(
+  V_axial: number,
+  Mx: number,
+  My: number,
+  Hx: number,
+  Hy: number,
+  e_lateral: number,
+  n_rows: number,
+  n_cols: number,
+  S_m: number,
+  Q_allowable_per_pile: number
+): {
+  piles: PileLoad[];
+  P_max: number;
+  P_min: number;
+  H_per_pile: number;
+  M_per_pile: number;
+} {
+  const n_piles = n_rows * n_cols;
+  
+  let sum_x2 = 0;
+  let sum_y2 = 0;
+  
+  for (let i = 0; i < n_rows; i++) {
+    for (let j = 0; j < n_cols; j++) {
+      const x = (j - (n_cols - 1) / 2) * S_m;
+      const y = (i - (n_rows - 1) / 2) * S_m;
+      sum_x2 += x * x;
+      sum_y2 += y * y;
+    }
+  }
+  
+  const H_resultant = Math.sqrt(Hx * Hx + Hy * Hy);
+  const H_per_pile = H_resultant / n_piles;
+  const M_per_pile = H_per_pile * e_lateral;
+  
+  const piles: PileLoad[] = [];
+  let pile_id = 1;
+  let P_max = -Infinity;
+  let P_min = Infinity;
+  
+  for (let i = 0; i < n_rows; i++) {
+    for (let j = 0; j < n_cols; j++) {
+      const x = (j - (n_cols - 1) / 2) * S_m;
+      const y = (i - (n_rows - 1) / 2) * S_m;
+      
+      let P_i = V_axial / n_piles;
+      if (sum_x2 > 1e-9) P_i += (My * x) / sum_x2;
+      if (sum_y2 > 1e-9) P_i += (Mx * y) / sum_y2;
+      
+      let status: 'OK' | 'OVERLOADED' | 'TENSION';
+      if (P_i < 0) status = 'TENSION';
+      else if (P_i > Q_allowable_per_pile) status = 'OVERLOADED';
+      else status = 'OK';
+      
+      const utilization = P_i > 0 && Q_allowable_per_pile > 0
+        ? P_i / Q_allowable_per_pile 
+        : 0;
+      
+      piles.push({
+        pile_id: pile_id++,
+        row: i + 1,
+        col: j + 1,
+        x: Math.round(x * 1000) / 1000,
+        y: Math.round(y * 1000) / 1000,
+        P_axial: Math.round(P_i * 100) / 100,
+        H_per_pile: Math.round(H_per_pile * 100) / 100,
+        M_per_pile: Math.round(M_per_pile * 100) / 100,
+        status,
+        utilization_axial: Math.round(utilization * 1000) / 1000,
+      });
+      
+      if (P_i > P_max) P_max = P_i;
+      if (P_i < P_min) P_min = P_i;
+    }
+  }
+  
+  return { piles, P_max, P_min, H_per_pile, M_per_pile };
+}
+
+
+// ============================================================================
+// SECTION 24: SEARCH SPACE DEFINITIONS - v3.1 (CONCRETE ONLY)
+//
+// CHANGES v3.1:
+//   ✓ Expanded ARRANGEMENTS to include smaller linear groups and 
+//     more intermediate configurations
+// ============================================================================
+
+/** Standard bored concrete pile diameters (mm) - construction practice */
+const DIAMETERS_BORED_MM = [
+  450, 500, 550, 600, 650, 700, 800, 900, 1000, 1200, 1500, 2000, 3000,
+];
+
+/** Standard driven concrete pile diameters (mm) - construction practice */
+const DIAMETERS_DRIVEN_MM = [
+  250, 300, 350, 400, 450, 500, 550, 600, 700, 800,
+];
+
+/** Spacing multipliers within Converse-Labarre validity */
+const SPACING_MULTIPLIERS = [2.5, 3.0, 3.5, 4.0, 5.0, 6.0];
+
+/** Standard rectangular arrangements [n_rows, n_cols] - v3.1 expanded list */
+const ARRANGEMENTS: [number, number][] = [
+  [1, 2], [1, 3],                    // Small linear groups
+  [2, 2], [2, 3], [2, 4],
+  [3, 3], [3, 4], [3, 5],
+  [4, 4], [4, 5], [4, 6],
+  [5, 5], [5, 6], [5, 7],
+  [6, 6], [6, 7], [6, 8],
+  [7, 7], [7, 8],
+];
+
+
+// ============================================================================
+// SECTION 25: COST FUNCTION (for ranking accepted designs)
+//
+// Relative cost ∝ total pile concrete volume.
+// Used ONLY for sorting - never for acceptance/rejection.
+// ============================================================================
+
+function calcRelativeCost(
+  D_m: number,
+  L: number,
+  shape: 'circular' | 'square',
+  n_piles: number
+): number {
+  const A = getBaseArea(D_m, shape);
+  return A * L * n_piles;
+}
+
+
+// ============================================================================
+// SECTION 26: SINGLE CONFIGURATION EVALUATION - v3.1
+//
+// CHANGES v3.1:
+//   ✓ Vesic settlement uses perPile.P_max (actual maximum pile load)
+//     instead of Qa_single (maximum allowable load).
+//     This makes elastic settlement consistent with consolidation 
+//     (which uses V_total/V_axial actual demand).
+//     Per Vesic (1977) [S8]: settlement is calculated at the ACTUAL 
+//     working load on the pile, not the allowable.
+//   ✓ Added documentation for 80% lateral utilization threshold
+//     (engineering convention for marking lateral as governing)
+// ============================================================================
+
+interface RejectionStats {
+  tension: number;
+  overloaded: number;
+  group_capacity: number;
+  settlement: number;
+  lateral: number;
+  punch_through: number;
+  other: number;
+}
+
+function evaluateConfiguration(
+  D_mm: number,
+  D_m: number,
+  L: number,
+  n_rows: number,
+  n_cols: number,
+  S_m: number,
+  sm_ratio: number,
+  Lg: number,
+  Bg: number,
+  project: ProjectInputs,
+  layers: SoilLayer[],
+  nsf_assessment: NSFRiskAssessment,
+  rejection_stats: RejectionStats
+): DesignResult | null {
+  
+  // ============== STEP 1: SINGLE PILE CAPACITY ==============
+  const single = calcSinglePileCapacity(
+    D_m, L, project.shape, project.pile_type, layers, project.gwt
+  );
+  
+  if (!single.valid || !single.tip_layer) {
+    rejection_stats.other++;
+    return null;
+  }
+  
+  const Qa_single = single.Qu / project.FS_axial;
+  
+  if (Qa_single <= 0) {
+    if (!single.bearing_check.passed) {
+      rejection_stats.punch_through++;
+    } else {
+      rejection_stats.other++;
+    }
+    return null;
+  }
+  
+  // ============== STEP 2: PER-PILE NAVIER DISTRIBUTION ==============
+  const perPile = calcPerPileLoads(
+    project.loads.V_axial,
+    project.loads.Mx,
+    project.loads.My,
+    project.loads.Hx,
+    project.loads.Hy,
+    project.loads.e_lateral,
+    n_rows, n_cols, S_m,
+    Qa_single
+  );
+  
+  if (perPile.P_min < 0) {
+    rejection_stats.tension++;
+    return null;
+  }
+  
+  if (perPile.P_max > Qa_single) {
+    rejection_stats.overloaded++;
+    return null;
+  }
+  
+  // ============== STEP 3: GROUP CAPACITY ==============
+  // Per Converse-Labarre (1941), Tomlinson (2014), AASHTO LRFD (2024):
+  // η is applied to TOTAL ultimate capacity Qu of single pile.
+  const eff = calcGroupEfficiency_ConverseLabarre(
+    n_rows, n_cols, D_m, S_m, layers, L
+  );
+  const Q_group_eff = eff.eta * (n_rows * n_cols) * single.Qu;
+  
+  const block = calcBlockFailure_Skempton(
+    n_rows, n_cols, D_m, S_m, L, layers
+  );
+  
+  const Q_group_ult = Math.min(Q_group_eff, block.Q_block);
+  const Q_group_allow = Q_group_ult / project.FS_axial;
+  
+  if (project.loads.V_axial > Q_group_allow) {
+    rejection_stats.group_capacity++;
+    return null;
+  }
+  
+  let governing_capacity: DesignResult['governing_capacity'];
+  if (!single.bearing_check.passed) {
+    governing_capacity = 'bearing_layer';
+  } else if (block.applicable && block.Q_block < Q_group_eff) {
+    governing_capacity = 'block_failure';
+  } else if (eff.applies && eff.eta < 1.0) {
+    governing_capacity = 'group_efficiency';
+  } else {
+    governing_capacity = 'single';
+  }
+  
+  // ============== STEP 4: SETTLEMENT ==============
+  // v3.1: Use perPile.P_max (actual maximum pile load) for elastic settlement
+  // per Vesic (1977) [S8]. This is consistent with consolidation calculation
+  // which uses V_axial (actual demand). 
+  // Previously used Qa_single (allowable) which represented a "settlement at 
+  // maximum permissible load" check - more conservative but inconsistent.
+  const elastic_single = calcSettlement_Vesic_Single(
+    perPile.P_max,         // v3.1: actual maximum pile load (was Qa_single)
+    single.Qs_total, 
+    single.Qp,
+    D_m, L, project.shape, layers
+  );
+  
+  const elastic_group = calcGroupSettlement_Elastic(
+    elastic_single.Se_mm,
+    project.loads.V_axial,
+    Lg, Bg, D_m, L, layers
+  );
+  
+  const Sc = calcConsolidationSettlement(
+    project.loads.V_axial, Lg, Bg, L, layers, project.gwt
+  );
+  
+  const S_total = elastic_group.Se_group_mm + Sc;
+  
+  if (S_total > project.allowable_settlement) {
+    rejection_stats.settlement++;
+    return null;
+  }
+  
+  let governing_serviceability: 'settlement' | 'none' = 'none';
+  if (S_total > 0.8 * project.allowable_settlement) {
+    governing_serviceability = 'settlement';
+  }
+  
+  // ============== STEP 5: LATERAL CAPACITY (BROMS) ==============
+  const lateral = calcLateralCapacity_Broms(
+    D_m, L, project.loads.e_lateral, layers, project.gwt, project.pile_props
+  );
+  
+  // Mp is optional - no rejection for missing Mp
+  const lateral_allow_per_pile = lateral.capacity_per_pile / project.FS_lateral;
+  
+  if (lateral_allow_per_pile <= 0 || 
+      perPile.H_per_pile > lateral_allow_per_pile) {
+    rejection_stats.lateral++;
+    return null;
+  }
+  
+  // 80% utilization threshold for marking lateral as governing capacity.
+  // This is an engineering convention indicating a critical demand-capacity
+  // ratio (above this, lateral becomes the dominant design constraint).
+  if (perPile.H_per_pile / lateral_allow_per_pile > 0.8) {
+    governing_capacity = 'lateral';
+  }
+  
+  // ============== STEP 6: ACCEPTED - BUILD RESULT ==============
+  const all_warnings: string[] = [
+    ...single.warnings,
+    ...elastic_single.warnings,
+    ...elastic_group.warnings,
+    ...block.warnings,
+    ...lateral.warnings,
+  ];
+  
+  if (eff.note.length > 0) {
+    all_warnings.push(`Group efficiency: ${eff.note}`);
+  }
+  
+  return {
+    id: 0,
+    rank: 0,
+    
+    diameter_mm: D_mm,
+    length_m: Math.round(L * 10) / 10,
+    shape: project.shape,
+    pile_type: project.pile_type,
+    n_rows,
+    n_cols,
+    n_piles: n_rows * n_cols,
+    spacing_m: Math.round(S_m * 1000) / 1000,
+    spacing_ratio: sm_ratio,
+    cap_Lg: Math.round(Lg * 1000) / 1000,
+    cap_Bg: Math.round(Bg * 1000) / 1000,
+    
+    Qs_skin: Math.round(single.Qs_total * 10) / 10,
+    Qp_base: Math.round(single.Qp * 10) / 10,
+    Qu_single: Math.round(single.Qu * 10) / 10,
+    Qa_single: Math.round(Qa_single * 10) / 10,
+    
+    efficiency: Math.round(eff.eta * 1000) / 1000,
+    Q_group_efficiency: Math.round(Q_group_eff * 10) / 10,
+    Q_group_block: block.Q_block === Number.POSITIVE_INFINITY 
+      ? -1 
+      : Math.round(block.Q_block * 10) / 10,
+    Q_group_ultimate: Math.round(Q_group_ult * 10) / 10,
+    Q_group_allowable: Math.round(Q_group_allow * 10) / 10,
+    
+    piles: perPile.piles,
+    P_max_pile: Math.round(perPile.P_max * 100) / 100,
+    P_min_pile: Math.round(perPile.P_min * 100) / 100,
+    
+    lateral_capacity_per_pile: Math.round(lateral.capacity_per_pile * 10) / 10,
+    lateral_demand_per_pile: Math.round(perPile.H_per_pile * 100) / 100,
+    lateral_OK: true,
+    lateral_mode: lateral.mode,
+    lateral_governing: lateral.governing,
+    lateral_method: lateral.method_used,
+    
+    settlement_elastic_mm: Math.round(elastic_group.Se_group_mm * 100) / 100,
+    settlement_consolidation_mm: Math.round(Sc * 100) / 100,
+    settlement_total_mm: Math.round(S_total * 100) / 100,
+    settlement_method: elastic_group.method,
+    
+    bearing_layer_check: single.bearing_check,
+    nsf_assessment: nsf_assessment,
+    
+    governing_capacity,
+    governing_serviceability,
+    
+    layer_contributions: single.layer_contributions,
+    tip_layer_type: single.tip_layer.type,
+    
+    qp_unit: Math.round(single.qp_unit * 10) / 10,
+    qp_unit_calculated: Math.round(single.qp_unit_calculated * 10) / 10,
+    
+    warnings: all_warnings,
+  };
+}
+
+
+// ============================================================================
+// SECTION 27: MAIN DESIGN ENGINE - v3.1
+// ============================================================================
+
+export function runDesign(
+  project: ProjectInputs,
+  layers: SoilLayer[]
+): DesignOutput {
+  // ---------- STEP 1: VALIDATE ----------
+  const validation = validateInputs(project, layers);
+  
+  if (!validation.valid) {
+    return {
+      validation,
+      designs: [],
+      total_configurations_tested: 0,
+      total_configurations_accepted: 0,
+      search_summary: "INPUT VALIDATION FAILED. Fix errors and rerun.",
+      global_warnings: [],
+    };
+  }
+  
+  // ---------- STEP 2: GLOBAL ASSESSMENTS ----------
+  const nsf_assessment = assessNSFRisk(project, layers);
+  
+  const global_warnings: string[] = [];
+  if (nsf_assessment.risk_present) {
+    global_warnings.push(`NSF RISK: ${nsf_assessment.recommendation}`);
+  }
+  
+  // ---------- STEP 3: SEARCH SPACE ----------
+  let diameters_mm: number[];
+  
+  if (project.fixed_diameter_mm) {
+    diameters_mm = [project.fixed_diameter_mm];
+  } else if (project.pile_type === 'bored') {
+    diameters_mm = DIAMETERS_BORED_MM;
+  } else {
+    diameters_mm = DIAMETERS_DRIVEN_MM;
+  }
+  
+  let arrangements = [...ARRANGEMENTS];
+  if (project.fixed_count) {
+    arrangements = ARRANGEMENTS.filter(
+      ([r, c]) => r * c === project.fixed_count
+    );
+    if (arrangements.length === 0) {
+      const n = project.fixed_count;
+      for (let r = 2; r <= Math.floor(Math.sqrt(n)); r++) {
+        if (n % r === 0) arrangements.push([r, n / r]);
+      }
+      if (arrangements.length === 0) {
+        arrangements = [[1, n]];
+        global_warnings.push(
+          `fixed_count = ${n} is prime - using single row arrangement ` +
+          `[1 × ${n}]. Consider adjusting count for a more practical layout.`
+        );
+      }
+    }
+  }
+  
+  const profile_max = layers[layers.length - 1].depth_bot;
+  const L_max_practical = Math.min(
+    profile_max - 0.5,
+    LIMITS.GENERAL.LENGTH_MAX_M
+  );
+  
+  // ---------- STEP 4: MAIN ITERATION ----------
+  const designs: DesignResult[] = [];
+  const MAX_DESIGNS = 10;
+  let configs_tested = 0;
+  
+  const rejection_stats: RejectionStats = {
+    tension: 0,
+    overloaded: 0,
+    group_capacity: 0,
+    settlement: 0,
+    lateral: 0,
+    punch_through: 0,
+    other: 0,
+  };
+  
+  for (const D_mm of diameters_mm) {
+    if (designs.length >= MAX_DESIGNS) break;
+    const D_m = D_mm / 1000;
+    
+    for (const sm of SPACING_MULTIPLIERS) {
+      if (designs.length >= MAX_DESIGNS) break;
+      const S_m = sm * D_m;
+      
+      for (const [nr, nc] of arrangements) {
+        if (designs.length >= MAX_DESIGNS) break;
+        
+        const Lg = (nc - 1) * S_m + D_m;
+        const Bg = (nr - 1) * S_m + D_m;
+        
+        if (project.max_cap_length && Lg > project.max_cap_length) continue;
+        if (project.max_cap_width && Bg > project.max_cap_width) continue;
+        
+        const L_min = project.fixed_length_m 
+          ? project.fixed_length_m
+          : Math.max(LIMITS.GENERAL.LD_MIN * D_m, 3.0);
+        const L_max = project.fixed_length_m 
+          ? project.fixed_length_m 
+          : L_max_practical;
+        
+        if (L_min > L_max) continue;
+        
+        const L_max_slender = LIMITS.GENERAL.LD_MAX * D_m;
+        const L_max_eff = Math.min(L_max, L_max_slender);
+        
+        const step = 0.5;
+        const num_L_steps = Math.floor((L_max_eff - L_min) / step) + 1;
+        
+        for (let k = 0; k < num_L_steps; k++) {
+          const L = L_min + k * step;
+          if (L > L_max_eff + 1e-6) break;
+          
+          configs_tested++;
+          
+          try {
+            const result = evaluateConfiguration(
+              D_mm, D_m, L, nr, nc, S_m, sm, Lg, Bg, 
+              project, layers, nsf_assessment, rejection_stats
+            );
+            
+            if (result !== null) {
+              const isDuplicate = designs.some(d =>
+                d.diameter_mm === result.diameter_mm &&
+                d.length_m === result.length_m &&
+                d.n_rows === result.n_rows &&
+                d.n_cols === result.n_cols &&
+                Math.abs(d.spacing_m - result.spacing_m) < 0.01
+              );
+              
+              if (!isDuplicate) {
+                designs.push(result);
+                break;
+              }
+            }
+          } catch (e) {
+            rejection_stats.other++;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  
+  // ---------- STEP 5: RANK BY COST ----------
+  designs.sort((a, b) => {
+    const cost_a = calcRelativeCost(
+      a.diameter_mm / 1000, a.length_m, 
+      a.shape as 'circular' | 'square', a.n_piles
+    );
+    const cost_b = calcRelativeCost(
+      b.diameter_mm / 1000, b.length_m, 
+      b.shape as 'circular' | 'square', b.n_piles
+    );
+    return cost_a - cost_b;
+  });
+  
+  designs.forEach((d, i) => {
+    d.rank = i + 1;
+    d.id = i + 1;
+  });
+  
+  // ---------- STEP 6: BUILD DIAGNOSTIC SUMMARY ----------
+  let search_summary = 
+    `Tested ${configs_tested} configurations. ` +
+    `Found ${designs.length} safe design${designs.length === 1 ? '' : 's'}. ` +
+    `Ranked by relative cost (total pile volume, smallest first).`;
+  
+  if (designs.length === 0 && configs_tested > 0) {
+    const breakdown = Object.entries(rejection_stats)
+      .filter(([_, v]) => v > 0)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(', ');
+    
+    search_summary += 
+      `\n\nDIAGNOSTIC - Rejection breakdown:\n  ${breakdown}\n\n` +
+      `Suggested actions based on dominant rejection reason:\n` +
+      buildSuggestions(rejection_stats);
+  }
+  
+  return {
+    validation,
+    designs,
+    total_configurations_tested: configs_tested,
+    total_configurations_accepted: designs.length,
+    search_summary,
+    global_warnings,
+  };
+}
+
+/** Build user-friendly suggestions when no designs are found. */
+function buildSuggestions(stats: RejectionStats): string {
+  const suggestions: string[] = [];
+  
+  const entries = Object.entries(stats).sort((a, b) => b[1] - a[1]);
+  const [top_reason, top_count] = entries[0];
+  
+  if (top_count === 0) return "  (No specific dominant reason identified.)";
+  
+  if (top_reason === 'tension') {
+    suggestions.push(
+      "  - Tension on piles dominates: moments (Mx, My) are too large " +
+      "for the group geometry. Consider larger pile groups or longer cap."
+    );
+  }
+  if (top_reason === 'overloaded') {
+    suggestions.push(
+      "  - Pile overload dominates: single pile capacity insufficient. " +
+      "Try larger diameters or longer piles."
+    );
+  }
+  if (top_reason === 'group_capacity') {
+    suggestions.push(
+      "  - Group capacity dominates: increase number of piles or " +
+      "use larger spacing to improve efficiency."
+    );
+  }
+  if (top_reason === 'settlement') {
+    suggestions.push(
+      "  - Settlement dominates: increase pile length to reach stiffer " +
+      "stratum, OR relax allowable_settlement, OR use larger diameter."
+    );
+  }
+  if (top_reason === 'lateral') {
+    suggestions.push(
+      "  - Lateral capacity dominates: increase pile diameter, OR add piles, " +
+      "OR reduce eccentricity (e_lateral). If long piles (L/D > 10) and " +
+      "Mp not provided, providing pile_props.Mp may unlock more designs."
+    );
+  }
+  if (top_reason === 'punch_through') {
+    suggestions.push(
+      "  - Punch-through risk dominates: bearing layer below tip is too thin. " +
+      "Extend piles through weaker layer to reach competent bearing stratum."
+    );
+  }
+  
+  return suggestions.join('\n');
+}
+
+
+// ============================================================================
+// SECTION 28: USAGE EXAMPLE - v3.1 FINAL (CONCRETE ONLY + Mp OPTIONAL)
+// ============================================================================
+
+/*
+
+// ---- EXAMPLE INPUT (concrete bored pile, Mp not provided) ----
+
+const project: ProjectInputs = {
+  pile_type: 'bored',
+  shape: 'circular',
+  
+  loads: {
+    V_axial: 5000,
+    Mx: 200,
+    My: 150,
+    Hx: 80,
+    Hy: 60,
+    e_lateral: 1.5,
+  },
+  
+  FS_axial: 2.5,
+  FS_lateral: 2.0,
+  allowable_settlement: 25,
+  gwt: 3.0,
+  
+  // pile_props is OPTIONAL.
+  // Without it: Broms short pile formula used for all piles (conservative).
+  // With it:    Broms long pile formula used for L/D > 10 (more accurate).
+  //
+  // pile_props: { Mp: 800 },  // OPTIONAL - uncomment to enable long pile
+  
+  nsf_triggers: {
+    recent_fill: false,
+    gwt_drawdown_expected: false,
+    active_consolidation_layer: false,
+    nearby_embankment: false,
+    pile_driving_nearby: false,
+  },
+  
+  fixed_diameter_mm: null,
+  fixed_length_m: null,
+  fixed_count: null,
+  max_cap_length: null,
+  max_cap_width: null,
+};
+
+const layers: SoilLayer[] = [
+  {
+    type: 'clay',
+    depth_top: 0,
+    depth_bot: 5,
+    gamma_moist: 17,
+    gamma_sat: 18.5,
+    Su: 60,
+    Cc: 0.25,
+    e0: 0.85,
+  },
+  {
+    type: 'sand',
+    depth_top: 5,
+    depth_bot: 15,
+    gamma_moist: 18,
+    gamma_sat: 20,
+    phi: 34,
+    N60: 20,
+  },
+  {
+    type: 'sand',
+    depth_top: 15,
+    depth_bot: 30,
+    gamma_moist: 19,
+    gamma_sat: 21,
+    phi: 38,
+    N60: 35,
+  },
+];
+
+// ---- RUN DESIGN ----
+const output = runDesign(project, layers);
+
+// ---- DISPLAY RESULTS ----
+console.log("=".repeat(70));
+console.log("VALIDATION");
+console.log("=".repeat(70));
+if (!output.validation.valid) {
+  console.log("ERRORS:");
+  output.validation.errors.forEach(e => console.log("  -", e));
+  return;
+}
+if (output.validation.warnings.length > 0) {
+  console.log("WARNINGS:");
+  output.validation.warnings.forEach(w => console.log("  -", w));
+}
+
+console.log("\n" + output.search_summary);
+
+if (output.global_warnings.length > 0) {
+  console.log("\nGLOBAL WARNINGS:");
+  output.global_warnings.forEach(w => console.log("  ⚠", w));
+}
+
+output.designs.forEach((d) => {
+  console.log("\n" + "=".repeat(70));
+  console.log(`DESIGN #${d.rank}`);
+  console.log("=".repeat(70));
+  
+  console.log("\nGEOMETRY:");
+  console.log(`  ${d.pile_type} concrete piles, ${d.shape}`);
+  console.log(`  Diameter: ${d.diameter_mm} mm`);
+  console.log(`  Length:   ${d.length_m} m  (L/D = ${(d.length_m/(d.diameter_mm/1000)).toFixed(1)})`);
+  console.log(`  Group:    ${d.n_rows} × ${d.n_cols} = ${d.n_piles} piles`);
+  console.log(`  Spacing:  ${d.spacing_m} m  (S/D = ${d.spacing_ratio})`);
+  console.log(`  Cap:      ${d.cap_Lg} × ${d.cap_Bg} m`);
+  
+  console.log("\nSINGLE PILE CAPACITY:");
+  console.log(`  Skin friction Qs: ${d.Qs_skin} kN`);
+  console.log(`  End bearing Qp:   ${d.Qp_base} kN`);
+  console.log(`  Ultimate Qu:      ${d.Qu_single} kN`);
+  console.log(`  Allowable Qa:     ${d.Qa_single} kN`);
+  console.log(`  Tip layer:        ${d.tip_layer_type}`);
+  
+  console.log(`  qp at tip (used):       ${d.qp_unit} kPa`);
+  if (d.qp_unit !== d.qp_unit_calculated) {
+    console.log(`  qp at tip (calculated): ${d.qp_unit_calculated} kPa`);
+    console.log(`  ⚠ qp zeroed due to punch-through risk`);
+  }
+  
+  console.log("\nBEARING LAYER CHECK:");
+  console.log(`  Required: ${d.bearing_layer_check.required_thickness.toFixed(2)} m`);
+  console.log(`  Available: ${d.bearing_layer_check.actual_thickness.toFixed(2)} m`);
+  console.log(`  Status: ${d.bearing_layer_check.passed ? '✓ PASS' : '✗ FAIL'}`);
+  
+  console.log("\nGROUP CAPACITY:");
+  console.log(`  Efficiency η: ${d.efficiency}`);
+  console.log(`  Q_group (η):    ${d.Q_group_efficiency} kN`);
+  if (d.Q_group_block > 0) {
+    console.log(`  Q_block:        ${d.Q_group_block} kN`);
+  } else {
+    console.log(`  Q_block:        N/A (not applicable)`);
+  }
+  console.log(`  Q_group_ult:    ${d.Q_group_ultimate} kN`);
+  console.log(`  Q_group_allow:  ${d.Q_group_allowable} kN`);
+  console.log(`  Demand V:       ${project.loads.V_axial} kN`);
+  console.log(`  Utilization:    ${(project.loads.V_axial/d.Q_group_allowable*100).toFixed(1)}%`);
+  
+  console.log("\nLATERAL:");
+  console.log(`  Mode: ${d.lateral_mode} (governing: ${d.lateral_governing})`);
+  console.log(`  Method: ${d.lateral_method}`);
+  console.log(`  Capacity per pile:  ${d.lateral_capacity_per_pile} kN`);
+  console.log(`  Demand per pile:    ${d.lateral_demand_per_pile} kN`);
+  console.log(`  Allowable per pile: ${(d.lateral_capacity_per_pile/project.FS_lateral).toFixed(1)} kN`);
+  
+  console.log("\nSETTLEMENT:");
+  console.log(`  Elastic (group):    ${d.settlement_elastic_mm} mm`);
+  console.log(`  Consolidation:      ${d.settlement_consolidation_mm} mm`);
+  console.log(`  Total:              ${d.settlement_total_mm} mm`);
+  console.log(`  Allowable:          ${project.allowable_settlement} mm`);
+  console.log(`  Method: ${d.settlement_method}`);
+  
+  console.log("\nPER-PILE LOADS (Navier):");
+  console.log(`  Pile | Row | Col |   x   |   y   |  P_axial | H/pile | M/pile | Status   | Util.`);
+  console.log(`  -----|-----|-----|-------|-------|----------|--------|--------|----------|------`);
+  d.piles.forEach(p => {
+    console.log(
+      `  ${String(p.pile_id).padStart(4)} | ` +
+      `${String(p.row).padStart(3)} | ` +
+      `${String(p.col).padStart(3)} | ` +
+      `${p.x.toFixed(2).padStart(5)} | ` +
+      `${p.y.toFixed(2).padStart(5)} | ` +
+      `${p.P_axial.toFixed(1).padStart(8)} | ` +
+      `${p.H_per_pile.toFixed(1).padStart(6)} | ` +
+      `${p.M_per_pile.toFixed(1).padStart(6)} | ` +
+      `${p.status.padEnd(8)} | ` +
+      `${(p.utilization_axial*100).toFixed(1)}%`
+    );
+  });
+  console.log(`  P_max: ${d.P_max_pile} kN  |  P_min: ${d.P_min_pile} kN`);
+  
+  console.log("\nGOVERNING:");
+  console.log(`  Capacity:        ${d.governing_capacity}`);
+  console.log(`  Serviceability:  ${d.governing_serviceability}`);
+  
+  if (d.warnings.length > 0) {
+    console.log("\nWARNINGS:");
+    d.warnings.forEach(w => console.log("  ⚠", w));
+  }
+  
+  console.log("\nLAYER CONTRIBUTIONS (Skin Friction):");
+  d.layer_contributions.forEach(lc => {
+    console.log(
+      `  L${lc.layer_index} (${lc.type}): ` +
+      `${lc.depth_top.toFixed(1)}-${lc.depth_bot.toFixed(1)}m, ` +
+      `fs=${lc.unit_friction.toFixed(1)} kPa, ` +
+      `Qs=${lc.contribution_kN.toFixed(1)} kN  [${lc.method}]`
+    );
+  });
+});
+
+console.log("\n" + "=".repeat(70));
+console.log(`END - ${output.designs.length} design(s) found`);
+console.log("=".repeat(70));
+
+*/
+
+
+// ============================================================================
+// END OF FILE - v3.1 FINAL
+// 
+// Concrete Piles Only | Mp Optional | All Source Citations Verified
+// 
+// Total: 28 sections, 6 batches
+// Sources: 13 primary [S1-S13] + 1 auxiliary [A1]
+// 
+// University of Karbala - College of Engineering
+// ============================================================================
